@@ -10,12 +10,13 @@ use crossbeam_channel::{Receiver, Sender};
 
 use super::audio_io::{load_for_project, read_wav, write_wav};
 use super::export::{ExportInput, ExportReport, export};
-use super::{Project, Source, TakeEntry, takes};
+use super::{HarmonyOf, Project, Source, TakeEntry, takes};
 use crate::audio::mixer::Audio;
 use crate::audio::speed::Ratio;
 use crate::audio::stretch::{self, STRETCHER_VERSION};
 use crate::feedback::PhraseScore;
 use crate::pitch::contour::Contour;
+use crate::pitch::harmony::{MusicalKey, shift_at, shift_curve, steps_name};
 use crate::pitch::offline::{ANALYZER_VERSION, analyse};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +94,19 @@ pub enum Job {
         input: ExportInput,
         dir: PathBuf,
     },
+    /// Pitch-shifts take `source` into a harmony saved as take `id` in `project_dir`: each of its
+    /// notes moves `steps` scale degrees within `key`.
+    Harmonise {
+        id: u32,
+        source: u32,
+        audio: Arc<Audio>,
+        contour: Contour,
+        key: MusicalKey,
+        steps: i32,
+        rate: u32,
+        start_frame: i64,
+        project_dir: PathBuf,
+    },
     /// Renders a source for a practice speed, or loads it from the cache when the key matches.
     /// `part` (index, count) places this source within the speed's progress.
     Stretch {
@@ -147,6 +161,12 @@ pub enum WorkerEvent {
         contour: Contour,
     },
     Exported(Result<ExportReport, String>),
+    /// A harmony take is on disk (`entry` not yet in the manifest).
+    Harmonised {
+        project_dir: PathBuf,
+        entry: TakeEntry,
+        audio: Arc<Audio>,
+    },
     StretchProgress {
         speed: Ratio,
         generation: u64,
@@ -285,6 +305,44 @@ fn run(job: Job, ev: &dyn Fn(WorkerEvent)) {
                 result,
             });
         }
+        Job::Harmonise {
+            id,
+            source,
+            audio,
+            contour,
+            key,
+            steps,
+            rate,
+            start_frame,
+            project_dir,
+        } => {
+            let label = format!("Making take {id}: {} take {source}", steps_name(steps));
+            let r = harmonise(&audio, &contour, key, steps, rate, |f| {
+                ev(WorkerEvent::Progress {
+                    label: label.clone(),
+                    fraction: f,
+                })
+            })
+            .and_then(|out| {
+                let dir = project_dir.join("takes");
+                takes::write_start_sidecar(&takes::take_path(&dir, id, "start"), start_frame)?;
+                write_wav(&takes::take_path(&dir, id, "wav"), &out, rate)?;
+                Ok(out)
+            });
+            match r {
+                Ok(out) => ev(WorkerEvent::Harmonised {
+                    project_dir,
+                    entry: TakeEntry {
+                        harmony: Some(HarmonyOf { source, steps, key }),
+                        ..TakeEntry::new(id, start_frame)
+                    },
+                    audio: Arc::new(out),
+                }),
+                Err(e) => ev(WorkerEvent::Error(format!(
+                    "Could not make a harmony from take {source}: {e:#}"
+                ))),
+            }
+        }
         Job::Export { input, dir } => {
             let r = export(&input, &dir, |f| {
                 ev(WorkerEvent::Progress {
@@ -295,6 +353,32 @@ fn run(job: Job, ev: &dyn Fn(WorkerEvent)) {
             ev(WorkerEvent::Exported(r.map_err(|e| format!("{e:#}"))));
         }
     }
+}
+
+/// `audio` (a take whose pYIN contour is `contour`) shifted so each note moves `steps` scale
+/// degrees within `key`.
+fn harmonise(
+    audio: &Audio,
+    contour: &Contour,
+    key: MusicalKey,
+    steps: i32,
+    rate: u32,
+    progress: impl Fn(f32),
+) -> Result<Audio> {
+    let notes = crate::feedback::notes(contour, rate);
+    anyhow::ensure!(!notes.is_empty(), "no sung notes were found in it");
+    let curve = shift_curve(&notes, key, steps);
+    let start = contour.start_frame;
+    stretch::transpose(
+        audio,
+        rate,
+        |k| shift_at(&curve, start + k as i64) as f32,
+        |f| {
+            progress(f);
+            true
+        },
+    )
+    .context("cancelled")
 }
 
 /// Cache key of a stretched source: source content, stretcher and speed.
@@ -458,6 +542,45 @@ fn open(dir: &Path, ev: &dyn Fn(WorkerEvent)) -> Result<LoadedProject> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn harmonise_moves_each_note_within_the_key() {
+        use crate::pitch::note::{hz_to_midi, midi_to_hz};
+        let rate = 48_000u32;
+        // A sung line C4 D4 E4, half a second each, with a little vibrato.
+        let line = [60.0f32, 62.0, 64.0];
+        let mut phase = 0.0f32;
+        let mut samples = Vec::new();
+        for &m in &line {
+            for i in 0..rate as usize / 2 {
+                let t = i as f32 / rate as f32;
+                let hz = midi_to_hz(m + 0.2 * (std::f32::consts::TAU * 5.0 * t).sin());
+                phase += std::f32::consts::TAU * hz / rate as f32;
+                samples.push(0.4 * (phase.sin() + 0.5 * (2.0 * phase).sin()));
+            }
+        }
+        let audio = Audio::mono(samples);
+        let start = 4800;
+        let contour = analyse(&audio.to_mono(), rate, start, |_| {});
+        let key = MusicalKey {
+            tonic: 0,
+            minor: false,
+        };
+        let out = harmonise(&audio, &contour, key, 2, rate, |_| {}).unwrap();
+        assert_eq!(out.frames(), audio.frames());
+
+        // A 3rd above in C major: C→E (+4), D→F (+3), E→G (+3).
+        let shifted = analyse(&out.to_mono(), rate, start, |_| {});
+        for (k, want) in [64.0f32, 65.0, 67.0].into_iter().enumerate() {
+            let mid = start + (k as i64 * 2 + 1) * rate as i64 / 4;
+            let got = (-2..=2)
+                .filter_map(|d| shifted.hz_at(mid + d * rate as i64 / 20))
+                .map(hz_to_midi)
+                .sum::<f32>()
+                / 5.0;
+            assert!((got - want).abs() < 0.3, "note {k}: {got} vs {want}");
+        }
+    }
 
     #[test]
     fn stretch_cache_is_reused_until_the_source_changes() {

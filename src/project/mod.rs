@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::speed::Ratio;
+use crate::pitch::harmony::MusicalKey;
 
 pub const MANIFEST: &str = "project.toml";
 pub const FORMAT_VERSION: u32 = 1;
@@ -63,6 +64,19 @@ pub struct TakeEntry {
     pub soloed: bool,
     pub volume_db: f32,
     pub visible: bool,
+    /// Set on a take made by pitch-shifting another into a harmony instead of being sung.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harmony: Option<HarmonyOf>,
+}
+
+/// Where a generated harmony take came from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HarmonyOf {
+    /// The take that was shifted.
+    pub source: u32,
+    /// Scale degrees it was moved by (2 = a 3rd above, −4 = a 5th below).
+    pub steps: i32,
+    pub key: MusicalKey,
 }
 
 impl TakeEntry {
@@ -74,11 +88,24 @@ impl TakeEntry {
             soloed: false,
             volume_db: 0.0,
             visible: true,
+            harmony: None,
         }
     }
 
     pub fn name(&self) -> String {
         format!("take {}", self.id)
+    }
+
+    /// E.g. "3rd above take 2 · G major", for a generated harmony.
+    pub fn harmony_label(&self) -> Option<String> {
+        self.harmony.as_ref().map(|h| {
+            format!(
+                "{} take {} · {}",
+                crate::pitch::harmony::steps_name(h.steps),
+                h.source,
+                h.key.name()
+            )
+        })
     }
 }
 
@@ -257,6 +284,17 @@ mod tests {
         p.manifest.takes.push(TakeEntry {
             volume_db: -3.0,
             ..TakeEntry::new(1, 4800)
+        });
+        p.manifest.takes.push(TakeEntry {
+            harmony: Some(HarmonyOf {
+                source: 1,
+                steps: 2,
+                key: MusicalKey {
+                    tonic: 7,
+                    minor: false,
+                },
+            }),
+            ..TakeEntry::new(2, 4800)
         });
         p.save().unwrap();
         let q = Project::open(&d).unwrap();

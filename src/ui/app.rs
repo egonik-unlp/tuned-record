@@ -18,6 +18,7 @@ use crate::audio::speed::{Ratio, step_speed};
 use crate::config::Config;
 use crate::feedback::Band;
 use crate::pitch::contour::Contour;
+use crate::pitch::harmony::{self, MusicalKey};
 use crate::pitch::level::{InputLevel, QuietWatch};
 use crate::pitch::live::HOP as LIVE_HOP;
 use crate::pitch::live_thread::{self, LivePoint};
@@ -91,6 +92,16 @@ pub struct PendingSpeed {
     vocals: Option<Arc<Audio>>,
 }
 
+/// Choosing how to turn a take into a harmony.
+pub struct HarmonyDialog {
+    pub source: u32,
+    pub key: MusicalKey,
+    /// Key detected from the take, shown as the suggestion.
+    pub detected: MusicalKey,
+    /// Scale degrees to move (2 = a 3rd above).
+    pub steps: i32,
+}
+
 pub struct ExportDialog {
     pub dir: PathBuf,
     pub running: bool,
@@ -123,6 +134,7 @@ pub struct App {
     pub view: PlotView,
     pub selected_take: Option<u32>,
     pub confirm_delete: Option<u32>,
+    pub harmony: Option<HarmonyDialog>,
     pub calibration: Option<Calibration>,
     pub audio_dialog: bool,
     /// Set when the devices dialog opens: the device lists are re-read once.
@@ -179,6 +191,7 @@ impl App {
             view: PlotView::default(),
             selected_take: None,
             confirm_delete: None,
+            harmony: None,
             calibration: None,
             audio_dialog: false,
             rescan_devices: false,
@@ -829,6 +842,75 @@ impl App {
         }
     }
 
+    /// Opens the harmony dialog for a take, with the key detected from what was sung.
+    pub fn open_harmony(&mut self, source: u32) {
+        let Some(t) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.take_index(source).map(|i| &s.takes[i]))
+        else {
+            return;
+        };
+        match harmony::detect_key(&t.contour) {
+            Some(key) => {
+                self.harmony = Some(HarmonyDialog {
+                    source,
+                    key,
+                    detected: key,
+                    steps: 2,
+                })
+            }
+            None => self.error(format!("Take {source} has no sung notes to harmonise.")),
+        }
+    }
+
+    /// Queues the harmony chosen in the dialog; it appears as a new take once rendered.
+    pub fn make_harmony(&mut self) {
+        let Some(d) = self.harmony.take() else { return };
+        if self.recording() {
+            return;
+        }
+        let Some(s) = &mut self.session else { return };
+        let Some(i) = s.take_index(d.source) else {
+            return;
+        };
+        let t = &s.takes[i];
+        let (Some(audio), true) = (t.audio.clone(), t.analysed) else {
+            return;
+        };
+        let (contour, start_frame) = (t.contour.clone(), t.entry.start_frame);
+        // The id is taken now, so a take recorded meanwhile gets the next one.
+        let id = s.project.manifest.next_take_id;
+        s.project.manifest.next_take_id += 1;
+        if let Some(err) = s.save_now() {
+            self.error(err);
+        }
+        let s = self.session.as_ref().unwrap();
+        if let Some(ctl) = &self.disk_ctl {
+            let _ = ctl.send(DiskControl::SetTarget {
+                takes_dir: s.project.takes_dir(),
+                next_id: s.project.manifest.next_take_id,
+            });
+        }
+        let _ = self.jobs.send(Job::Harmonise {
+            id,
+            source: d.source,
+            audio,
+            contour,
+            key: d.key,
+            steps: d.steps,
+            rate: s.rate(),
+            start_frame,
+            project_dir: s.project.dir.clone(),
+        });
+        self.hint(format!(
+            "Making take {id}: {} take {} in {}…",
+            harmony::steps_name(d.steps),
+            d.source,
+            d.key.name()
+        ));
+    }
+
     // ---- audio devices ----------------------------------------------------------------------
 
     /// Records from `port` from now on (and whenever it is present at start-up).
@@ -1287,6 +1369,46 @@ impl App {
                     result,
                     ..
                 } => self.stretched(kind, generation, result),
+                WorkerEvent::Harmonised {
+                    project_dir,
+                    entry,
+                    audio,
+                } => {
+                    let Some(s) = &mut self.session else { continue };
+                    if s.project.dir != project_dir {
+                        continue; // another project was opened meanwhile; it is recovered there
+                    }
+                    let id = entry.id;
+                    let start_frame = entry.start_frame;
+                    let label = entry.harmony_label().unwrap_or_default();
+                    s.project.manifest.takes.push(entry.clone());
+                    s.project.manifest.takes.sort_by_key(|t| t.id);
+                    if let Some(err) = s.save_now() {
+                        self.error(err);
+                    }
+                    let s = self.session.as_mut().unwrap();
+                    let at = s.takes.partition_point(|t| t.entry.id < id);
+                    s.takes.insert(
+                        at,
+                        TakeState {
+                            entry,
+                            audio: Some(audio.clone()),
+                            contour: Contour::new(start_frame, LIVE_HOP as u32),
+                            analysed: false,
+                            scores: Vec::new(),
+                        },
+                    );
+                    let _ = self.jobs.send(Job::AnalyseTake {
+                        id,
+                        audio,
+                        rate: s.rate(),
+                        start_frame,
+                        f0_path: s.project.take_file(id, "f0"),
+                    });
+                    self.selected_take = Some(id);
+                    self.push_playback();
+                    self.hint(format!("Take {id} added: {label}."));
+                }
                 WorkerEvent::Exported(r) => {
                     if let Some(d) = &mut self.export {
                         d.running = false;
@@ -1300,7 +1422,11 @@ impl App {
     // ---- keyboard ---------------------------------------------------------------------------
 
     pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.confirm_delete.is_some() || self.export.is_some() || self.calibration.is_some() {
+        if self.confirm_delete.is_some()
+            || self.export.is_some()
+            || self.calibration.is_some()
+            || self.harmony.is_some()
+        {
             return; // dialogs own the keyboard
         }
         let no_focus = ctx.memory(|m| m.focused().is_none());

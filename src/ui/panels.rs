@@ -10,6 +10,7 @@ use super::timeline::{self, OverviewInput};
 use crate::audio::engine::{Routing, device_of, short_port};
 use crate::audio::speed::SPEEDS;
 use crate::feedback::Band;
+use crate::pitch::harmony::{self, MusicalKey};
 use crate::pitch::level::InputLevel;
 use crate::pitch::note::NoteReading;
 use crate::project::worker::SourceKind;
@@ -741,6 +742,7 @@ impl App {
         let mut changed: Vec<usize> = Vec::new();
         let mut delete = None;
         let mut select = None;
+        let mut harmonise = None;
         for (i, t) in s.takes.iter_mut().enumerate() {
             let id = t.entry.id;
             let color = theme::take_color(id);
@@ -782,6 +784,9 @@ impl App {
                             ui.spinner().on_hover_text("analysing");
                         }
                     });
+                    if let Some(label) = t.entry.harmony_label() {
+                        ui.label(RichText::new(format!("♫ {label}")).small().color(theme::TEXT_DIM));
+                    }
                     ui.horizontal(|ui| {
                         let name = t.entry.name();
                         if labeled_button(
@@ -820,6 +825,14 @@ impl App {
                         }
                         if labeled_button(
                             ui,
+                            recording_take.is_none() && t.analysed && t.audio.is_some(),
+                            "♫",
+                            &format!("Make a harmony from {name}: a new take, pitch-shifted within the key"),
+                        ) {
+                            harmonise = Some(id);
+                        }
+                        if labeled_button(
+                            ui,
                             recording_take != Some(id),
                             "🗑",
                             &format!("Delete {}", t.entry.name()),
@@ -840,6 +853,9 @@ impl App {
         }
         if let Some(id) = listen {
             self.listen_to_take(id);
+        }
+        if let Some(id) = harmonise {
+            self.open_harmony(id);
         }
     }
 
@@ -971,6 +987,57 @@ impl App {
                 }
                 Some(false) => self.confirm_delete = None,
                 None if r.should_close() => self.confirm_delete = None,
+                None => {}
+            }
+        }
+
+        if let Some(d) = &mut self.harmony {
+            let mut choice = None;
+            let r = egui::Modal::new(egui::Id::new("harmony")).show(ctx, |ui| {
+                ui.heading(format!("Harmony from take {}", d.source));
+                ui.label(
+                    "A new take is made by pitch-shifting this one. Each note moves by the \
+                     interval within the key (a 3rd is 3 or 4 semitones, whichever stays in the \
+                     scale), keeping your timing, vibrato and tone.",
+                );
+                ui.add_space(6.0);
+                egui::ComboBox::from_label("Interval")
+                    .selected_text(harmony::steps_name(d.steps))
+                    .show_ui(ui, |ui| {
+                        for steps in [7, 5, 4, 3, 2, -2, -3, -4, -5, -7] {
+                            ui.selectable_value(&mut d.steps, steps, harmony::steps_name(steps));
+                        }
+                    });
+                let key_label = |k: MusicalKey| {
+                    if k == d.detected {
+                        format!("{} (detected)", k.name())
+                    } else {
+                        k.name()
+                    }
+                };
+                egui::ComboBox::from_label("Key")
+                    .selected_text(key_label(d.key))
+                    .show_ui(ui, |ui| {
+                        for k in MusicalKey::all() {
+                            ui.selectable_value(&mut d.key, k, key_label(k));
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Make harmony").clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        choice = Some(false);
+                    }
+                });
+            });
+            match choice {
+                Some(true) => self.make_harmony(),
+                Some(false) => self.harmony = None,
+                None if r.should_close() => self.harmony = None,
                 None => {}
             }
         }
