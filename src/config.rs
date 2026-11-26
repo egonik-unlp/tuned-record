@@ -22,6 +22,9 @@ pub struct Config {
     /// is present.
     #[serde(default)]
     pub output_device: Option<String>,
+    /// Software gain applied to the input, in dB.
+    #[serde(default)]
+    pub input_gain_db: f32,
     /// Show the lyrics in their own window instead of under the plot.
     #[serde(default)]
     pub lyrics_window: bool,

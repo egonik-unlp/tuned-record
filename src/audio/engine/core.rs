@@ -74,6 +74,8 @@ pub(super) struct Cycle {
     playing: bool,
     recording: bool,
     loop_range: Option<(i64, i64)>,
+    /// Preallocated buffer for the gained mic block.
+    scratch: Vec<f32>,
 }
 
 impl Cycle {
@@ -95,6 +97,7 @@ impl Cycle {
             playing: false,
             recording: false,
             loop_range: None,
+            scratch: Vec::with_capacity(16_384),
         };
         let control = Control {
             commands: cmd_tx,
@@ -213,6 +216,16 @@ impl Cycle {
     /// Second half of a period: stamps and hands off the mic block (as long as the outputs just
     /// rendered), then advances the song clock and publishes the state.
     pub fn capture(&mut self, mic: &[f32], comp: i64) {
+        let gain = crate::audio::mixer::db_to_gain(f32::from_bits(
+            self.shared.input_gain_db.load(Relaxed),
+        ));
+        let mic = if gain != 1.0 && mic.len() <= self.scratch.capacity() {
+            self.scratch.clear();
+            self.scratch.extend(mic.iter().map(|s| s * gain));
+            &self.scratch[..]
+        } else {
+            mic
+        };
         let n = mic.len();
         let song_first = self.captured_frame(comp);
         let h = self.header(BlockKind::Data, song_first, n);

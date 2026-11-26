@@ -377,6 +377,27 @@ impl App {
                         if let Some(level) = &self.input_level {
                             input_meter(ui, level, self.input_warning().is_some());
                         }
+                        let mut gain = self.config.input_gain_db;
+                        let r = ui
+                            .add(
+                                egui::DragValue::new(&mut gain)
+                                    .range(-24.0..=24.0)
+                                    .speed(0.2)
+                                    .fixed_decimals(1)
+                                    .prefix("in ")
+                                    .suffix(" dB"),
+                            )
+                            .on_hover_text("Input gain: drag or type; double-click resets to 0 dB");
+                        if r.double_clicked() {
+                            gain = 0.0;
+                        }
+                        self.config.input_gain_db = gain;
+                        if r.drag_stopped() || r.lost_focus() || r.double_clicked() {
+                            let _ = self.config.save();
+                        }
+                        e.shared
+                            .input_gain_db
+                            .store(gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
                     }
                     None => {
                         ui.label(RichText::new("audio off").color(theme::OFF));
