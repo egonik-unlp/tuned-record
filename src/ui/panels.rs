@@ -192,6 +192,7 @@ impl App {
         egui::Panel::bottom("readout")
             .exact_size(44.0)
             .show(ui, |ui| self.readout(ui));
+        self.lyrics(ui);
         if self.session.is_some() {
             egui::Panel::right("side")
                 .resizable(true)
@@ -216,6 +217,37 @@ impl App {
         });
         let ctx = ui.ctx().clone();
         self.dialogs(&ctx);
+    }
+
+    /// Lyrics under the plot, or in their own window (closing it docks them back).
+    fn lyrics(&mut self, ui: &mut Ui) {
+        let ms = self.lyrics_ms();
+        let Some(l) = self.session.as_ref().and_then(|s| s.lyrics.as_ref()) else {
+            return;
+        };
+        if !self.config.lyrics_window {
+            egui::Panel::bottom("lyrics").show(ui, |ui| super::lyrics::view(ui, l, ms, 22.0, 1));
+            return;
+        }
+        let mut closed = false;
+        ui.ctx().show_viewport_immediate(
+            egui::ViewportId::from_hash_of("lyrics"),
+            egui::ViewportBuilder::default()
+                .with_title("Lyrics")
+                .with_inner_size([700.0, 400.0]),
+            |ui, _| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let size = (ui.available_height() / 6.0).clamp(18.0, 96.0);
+                    ui.add_space(size * 0.3);
+                    super::lyrics::view(ui, l, ms, size, 2);
+                });
+                closed = ui.input(|i| i.viewport().close_requested());
+            },
+        );
+        if closed {
+            self.config.lyrics_window = false;
+            let _ = self.config.save();
+        }
     }
 
     fn transport_bar(&mut self, ui: &mut Ui) {
@@ -605,6 +637,41 @@ impl App {
                 self.import(kind, p);
             }
         }
+
+        let lyrics_name = self
+            .session
+            .as_ref()
+            .and_then(|s| s.project.manifest.lyrics.as_ref())
+            .map(|s| s.original_name.clone());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Lyrics").strong());
+            ui.label(lyrics_name.unwrap_or_else(|| "none".into()));
+        });
+        ui.horizontal(|ui| {
+            if labeled_button(
+                ui,
+                !self.recording(),
+                "Import lyrics…",
+                "Import time-coded lyrics (.lrc or .srt)",
+            ) && let Some(p) = rfd::FileDialog::new()
+                .set_title("Import lyrics")
+                .add_filter("Lyrics (LRC, SRT)", &["lrc", "srt", "txt"])
+                .pick_file()
+            {
+                self.import_lyrics(p);
+            }
+            let has = self.session.as_ref().is_some_and(|s| s.lyrics.is_some());
+            let window = self.config.lyrics_window;
+            let (text, label) = if window {
+                ("⬇ Show under plot", "Show the lyrics under the plot")
+            } else {
+                ("⧉ Open in window", "Show the lyrics in a separate window")
+            };
+            if labeled_button(ui, has, text, label) {
+                self.config.lyrics_window = !window;
+                let _ = self.config.save();
+            }
+        });
 
         let s = self.session.as_mut().unwrap();
         let has_stem = s.vocals.is_some();

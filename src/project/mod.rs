@@ -4,6 +4,7 @@
 //! <dir>/project.toml        manifest
 //! <dir>/sources/backing.wav f32, project rate
 //! <dir>/sources/vocals.wav  f32, project rate
+//! <dir>/sources/lyrics.lrc  time-coded lyrics, or lyrics.srt (optional)
 //! <dir>/cache/reference.f0  reference contour (keyed by stem hash + analyzer version)
 //! <dir>/cache/stretch-<source>-<pct>.wav (+ .key)  a source rendered for a practice speed
 //! <dir>/takes/take-NNN.wav  mono f32 + .f0 contour + .scores.json + .start sidecar
@@ -115,6 +116,9 @@ pub struct Manifest {
     pub sample_rate: u32,
     pub backing: Option<Source>,
     pub vocals: Option<Source>,
+    /// Time-coded lyrics (LRC or SRT), copied into `sources/`.
+    #[serde(default)]
+    pub lyrics: Option<Source>,
     #[serde(default)]
     pub guide: Guide,
     #[serde(default)]
@@ -152,6 +156,7 @@ impl Project {
                 sample_rate,
                 backing: None,
                 vocals: None,
+                lyrics: None,
                 guide: Guide::default(),
                 takes: Vec::new(),
                 next_take_id: 1,
@@ -199,6 +204,43 @@ impl Project {
 
     pub fn path(&self, rel: &str) -> PathBuf {
         self.dir.join(rel)
+    }
+
+    /// Copies an LRC or SRT file into the project and records it in the manifest.
+    pub fn import_lyrics(&mut self, from: &Path) -> Result<crate::lyrics::Lyrics> {
+        let text =
+            std::fs::read(from).with_context(|| format!("could not read {}", from.display()))?;
+        let lyrics = crate::lyrics::parse(&String::from_utf8_lossy(&text));
+        if lyrics.lines.is_empty() {
+            bail!(
+                "{} has no time-coded lines ([mm:ss.xx] text)",
+                from.display()
+            );
+        }
+        let ext = if String::from_utf8_lossy(&text).contains("-->") {
+            "srt"
+        } else {
+            "lrc"
+        };
+        let file = format!("sources/lyrics.{ext}");
+        if let Some(old) = &self.manifest.lyrics {
+            let _ = std::fs::remove_file(self.path(&old.file));
+        }
+        std::fs::write(self.path(&file), &text)?;
+        self.manifest.lyrics = Some(Source {
+            file,
+            original_name: from
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+        });
+        self.save()?;
+        Ok(lyrics)
+    }
+
+    pub fn load_lyrics(&self) -> Option<crate::lyrics::Lyrics> {
+        let src = self.manifest.lyrics.as_ref()?;
+        let text = std::fs::read(self.path(&src.file)).ok()?;
+        Some(crate::lyrics::parse(&String::from_utf8_lossy(&text)))
     }
 
     pub fn reference_cache(&self) -> PathBuf {

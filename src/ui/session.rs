@@ -57,6 +57,7 @@ pub struct Session {
     pub takes: Vec<TakeState>,
     /// Sources rendered for the selected practice speed (none at 100 %).
     pub stretched: Option<Stretched>,
+    pub lyrics: Option<crate::lyrics::Lyrics>,
     /// The target segmented into steady notes (untransposed), see [`Session::refresh_notes`].
     pub notes: Vec<Note>,
     /// What `notes` were computed from: target take, contour start, hop and length.
@@ -67,6 +68,7 @@ pub struct Session {
 impl Session {
     pub fn new(project: Project, rate_ok: bool) -> Self {
         Self {
+            lyrics: project.load_lyrics(),
             project,
             rate_ok,
             backing: None,

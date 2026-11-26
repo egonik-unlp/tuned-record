@@ -789,6 +789,19 @@ impl App {
         });
     }
 
+    pub fn import_lyrics(&mut self, from: PathBuf) {
+        let Some(s) = &mut self.session else { return };
+        match s.project.import_lyrics(&from) {
+            Ok(l) => s.lyrics = Some(l),
+            Err(e) => self.error(format!("Could not import lyrics: {e:#}")),
+        }
+    }
+
+    /// Song time the lyrics follow, in milliseconds.
+    pub fn lyrics_ms(&self) -> i64 {
+        self.playhead() * 1000 / self.rate.max(1) as i64
+    }
+
     pub fn start_export(&mut self) {
         let (Some(s), Some(d)) = (&self.session, &mut self.export) else {
             return;
