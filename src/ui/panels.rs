@@ -5,6 +5,7 @@ use egui::{Align, Color32, Layout, RichText, Stroke, Ui, Vec2, WidgetInfo, Widge
 
 use super::app::{App, Calibration, NEEDS_FULL_SPEED, ONE_DRIVER, PendingDevice};
 use super::plot::{self, PlotInput, TuneAction, TuneView};
+use super::session::Row;
 use super::theme;
 use super::timeline::{self, OverviewInput};
 use crate::audio::engine::{Routing, device_of, short_port};
@@ -13,7 +14,7 @@ use crate::feedback::Band;
 use crate::pitch::harmony::{Scale, ScaleKind};
 use crate::pitch::level::InputLevel;
 use crate::pitch::note::NoteReading;
-use crate::project::worker::SourceKind;
+use crate::project::{SourceKind, TakeSource};
 
 const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "flac", "mp3", "ogg", "oga", "m4a", "aac", "aiff", "aif",
@@ -103,6 +104,125 @@ fn labeled_button(
         .on_hover_text(label);
     let l = label.to_string();
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &l));
+    r.clicked()
+}
+
+/// What a row of the takes list is: decides which controls it shows (design.md → Row UI).
+#[derive(Clone, Copy, PartialEq)]
+enum RowKind {
+    Take,
+    Source { pitch_tools: bool },
+}
+
+impl RowKind {
+    /// 👁 and ♫: always on a take, with pitch tools on a source.
+    fn pitch_controls(self) -> bool {
+        match self {
+            RowKind::Take => true,
+            RowKind::Source { pitch_tools } => pitch_tools,
+        }
+    }
+}
+
+/// A row's mix settings, edited in place by its controls.
+struct RowMix<'a> {
+    muted: &'a mut bool,
+    soloed: &'a mut bool,
+    volume_db: &'a mut f32,
+    /// 👁: its contour on the plot.
+    visible: &'a mut bool,
+}
+
+/// The line of controls shared by take and source rows.
+struct RowControls {
+    kind: RowKind,
+    /// "take 3", "backing", "guide voice".
+    name: String,
+    can_listen: bool,
+    listen_label: String,
+    mute_label: String,
+    can_harmonise: bool,
+    can_delete: bool,
+    delete_label: String,
+}
+
+#[derive(Default)]
+struct RowEvents {
+    changed: bool,
+    /// S was turned on: the row becomes the only soloed one.
+    soloed: bool,
+    listen: bool,
+    harmonise: bool,
+    delete: bool,
+}
+
+/// "take 3" → "Take 3".
+fn capitalised(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+}
+
+/// ▶ M S 👁 volume ♫ 🗑, as the row's kind allows.
+fn row_controls(ui: &mut Ui, c: &RowControls, mix: RowMix) -> RowEvents {
+    let mut ev = RowEvents::default();
+    let name = &c.name;
+    ui.horizontal(|ui| {
+        ev.listen = labeled_button(ui, c.can_listen, "▶", &c.listen_label);
+        ev.changed |= labeled_toggle(ui, mix.muted, "M", c.mute_label.clone());
+        if labeled_toggle(
+            ui,
+            mix.soloed,
+            "S",
+            format!("Solo {name} (the only soloed row)"),
+        ) {
+            ev.changed = true;
+            ev.soloed = *mix.soloed;
+        }
+        if c.kind.pitch_controls() {
+            ev.changed |= labeled_toggle(ui, mix.visible, "👁", format!("Show {name} contour"));
+        }
+        let mut vol = *mix.volume_db;
+        let r = ui.add(
+            egui::Slider::new(&mut vol, -60.0..=6.0)
+                .suffix(" dB")
+                .show_value(true),
+        );
+        let label = format!("{} volume", capitalised(name));
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Slider, true, &label));
+        if r.changed() {
+            *mix.volume_db = vol;
+            ev.changed = true;
+        }
+        if c.kind.pitch_controls() {
+            ev.harmonise = labeled_button(
+                ui,
+                c.can_harmonise,
+                "♫",
+                &format!("Make a harmony from {name}: a new take, pitch-shifted within the key"),
+            );
+        }
+        ev.delete = labeled_button(ui, c.can_delete, "🗑", &c.delete_label);
+    });
+    ev
+}
+
+/// The small colour square that starts a row.
+fn swatch(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, color);
+}
+
+/// A "Snap to scale…" button; true when clicked.
+fn snap_button(ui: &mut Ui, ready: bool, name: &str, why_not: &str) -> bool {
+    let r = ui
+        .add_enabled(ready, egui::Button::new("Snap to scale…").small())
+        .on_hover_text(format!(
+            "Make a tuned copy of {name}: each note pulled to the nearest note of a scale"
+        ))
+        .on_disabled_hover_text(why_not);
+    let l = format!("Snap {name} to a scale");
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ready, &l));
     r.clicked()
 }
 
@@ -478,13 +598,12 @@ impl App {
                 self.speed_buttons(ui, speed_enabled);
                 ui.separator();
                 let Some(s) = &self.session else { return };
-                let audition = self.audition.map(|a| a.take);
-                let mut what = match audition {
-                    Some(id) => format!(
-                        "Listening to take {id}: {}",
-                        s.plays_summary(audition, self.speed)
-                    ),
-                    None => format!("Play plays: {}", s.plays_summary(None, self.speed)),
+                let listen = self.audition.map(|a| a.what);
+                let plays = s.plays_summary(listen, self.speed);
+                let mut what = match listen {
+                    Some(Row::Take(id)) => format!("Listening to take {id}: {plays}"),
+                    Some(Row::Source(k)) => format!("Listening to the {}: {plays}", k.name()),
+                    None => format!("Play plays: {plays}"),
                 };
                 if let Some((a, b)) = self.loop_range {
                     what.push_str(&format!(
@@ -746,39 +865,12 @@ impl App {
             }
         });
 
-        let s = self.session.as_mut().unwrap();
-        let has_stem = s.vocals.is_some();
-        let mut changed = false;
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let mut audible = s.project.manifest.guide.audible;
-            if ui
-                .add_enabled(
-                    has_stem,
-                    egui::Checkbox::new(&mut audible, "Audible guide (G)"),
-                )
-                .changed()
-            {
-                s.project.manifest.guide.audible = audible;
-                changed = true;
-            }
-        });
-        let mut level = s.project.manifest.guide.level_db;
-        if ui
-            .add_enabled(
-                has_stem,
-                egui::Slider::new(&mut level, -40.0..=6.0)
-                    .suffix(" dB")
-                    .text("guide level"),
-            )
-            .changed()
-        {
-            s.project.manifest.guide.level_db = level;
-            changed = true;
-        }
-        if changed {
-            s.mark_dirty();
-            self.push_playback();
+        if self.session.as_ref().is_some_and(|s| s.vocals.is_some()) {
+            ui.label(
+                RichText::new("Guide voice volume and mute are in the Takes list (G mutes it).")
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
         }
 
         ui.add_space(8.0);
@@ -867,8 +959,133 @@ impl App {
         );
     }
 
+    /// The backing and the guide voice, above the takes, with a take's controls.
+    fn source_rows(&mut self, ui: &mut Ui) {
+        let can_listen = self.transport_ready() && !self.recording();
+        let recording = self.recording_take.is_some();
+        let s = self.session.as_ref().unwrap();
+        let mut any = false;
+        let mut set = None;
+        let mut solo = None;
+        let mut listen = None;
+        let mut harmonise = None;
+        let mut snap = None;
+        let mut remove = None;
+        let mut tools = None;
+        for kind in SourceKind::ALL.into_iter().filter(|&k| s.has_source(k)) {
+            any = true;
+            let mut mix = s.project.manifest.source_mix(kind);
+            let file = s
+                .project
+                .manifest
+                .source(kind)
+                .map_or_else(String::new, |f| f.original_name.clone());
+            let name = kind.name();
+            let source = TakeSource::Track(kind);
+            let analysing = kind == SourceKind::Backing && s.analysing_backing;
+            let ready = !recording && s.source_contour(source).is_some();
+            let why_not = if recording {
+                "Not while recording"
+            } else if kind == SourceKind::Backing {
+                "Analysing the backing's pitch…"
+            } else {
+                "Analysing the vocal stem…"
+            };
+            egui::Frame::group(ui.style())
+                .stroke(Stroke::new(1.0, theme::GRID_C))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        swatch(ui, theme::REFERENCE_GHOST);
+                        ui.label(RichText::new(capitalised(name)).strong());
+                        ui.label(RichText::new(&file).small().color(theme::TEXT_DIM));
+                        if analysing {
+                            ui.spinner().on_hover_text("analysing its pitch");
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let mut on = mix.pitch_tools;
+                        let help = match kind {
+                            SourceKind::Backing => "Pitch tools for the backing: show its pitch line, make a harmony or a tuned take from it (it is a mix: results depend on one voice standing out)",
+                            SourceKind::Vocals => "Pitch tools for the guide voice: show its pitch line, make a harmony or a tuned take from it",
+                        };
+                        if labeled_toggle(ui, &mut on, "Pitch tools", help.into()) {
+                            tools = Some((kind, on));
+                        }
+                        if mix.pitch_tools && snap_button(ui, ready, name, why_not) {
+                            snap = Some(source);
+                        }
+                    });
+                    let controls = RowControls {
+                        kind: RowKind::Source {
+                            pitch_tools: mix.pitch_tools,
+                        },
+                        name: name.into(),
+                        can_listen,
+                        listen_label: format!("Listen to the {name} alone"),
+                        mute_label: match kind {
+                            SourceKind::Backing => "Mute backing".into(),
+                            SourceKind::Vocals => "Mute guide voice (G)".into(),
+                        },
+                        can_harmonise: ready,
+                        can_delete: !recording,
+                        delete_label: format!("Remove the {name} from the project"),
+                    };
+                    let ev = row_controls(
+                        ui,
+                        &controls,
+                        RowMix {
+                            muted: &mut mix.muted,
+                            soloed: &mut mix.soloed,
+                            volume_db: &mut mix.volume_db,
+                            visible: &mut mix.show_contour,
+                        },
+                    );
+                    if ev.changed {
+                        set = Some((kind, mix));
+                    }
+                    if ev.soloed {
+                        solo = Some(Row::Source(kind));
+                    }
+                    if ev.listen {
+                        listen = Some(kind);
+                    }
+                    if ev.harmonise {
+                        harmonise = Some(source);
+                    }
+                    if ev.delete {
+                        remove = Some(kind);
+                    }
+                });
+        }
+        if any {
+            ui.separator();
+        }
+        if let Some((kind, mix)) = set {
+            self.set_source_mix(kind, mix);
+        }
+        if let Some(row) = solo {
+            self.solo_only(row);
+        }
+        if let Some((kind, on)) = tools {
+            self.request_pitch_tools(kind, on);
+        }
+        if let Some(kind) = listen {
+            self.listen_to_source(kind);
+        }
+        if let Some(src) = harmonise {
+            self.open_harmony(src);
+        }
+        if let Some(src) = snap {
+            self.open_snap(src);
+        }
+        if let Some(kind) = remove {
+            self.confirm_remove_source = Some(kind);
+        }
+    }
+
     fn takes_panel(&mut self, ui: &mut Ui) {
         ui.heading("Takes");
+        self.source_rows(ui);
         let rate = self.rate;
         let recording_take = self.recording_take;
         let can_listen = self.transport_ready() && !self.recording();
@@ -880,6 +1097,7 @@ impl App {
             return;
         }
         let mut changed: Vec<usize> = Vec::new();
+        let mut solo = None;
         let mut delete = None;
         let mut select = None;
         let mut harmonise = None;
@@ -897,9 +1115,7 @@ impl App {
                 ))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 2.0, color);
+                        swatch(ui, color);
                         let name = t.entry.name();
                         if ui
                             .selectable_label(selected, RichText::new(&name).strong())
@@ -931,6 +1147,7 @@ impl App {
                         ui.label(RichText::new(format!("♫ {label}")).small().color(theme::TEXT_DIM));
                     }
                     let name = t.entry.name();
+                    let ready = recording_take.is_none() && t.analysed && t.audio.is_some();
                     if let Some(label) = t.entry.tuned_label() {
                         ui.horizontal(|ui| {
                             let mut on = tuning == Some(id);
@@ -956,76 +1173,51 @@ impl App {
                             ui.label(RichText::new(format!("♮ {label}")).small().color(theme::TEXT_DIM));
                         });
                     } else {
-                        let ready = recording_take.is_none() && t.analysed && t.audio.is_some();
-                        let r = ui
-                            .add_enabled(ready, egui::Button::new("Snap to scale…").small())
-                            .on_hover_text(format!(
-                                "Make a tuned copy of {name}: each note pulled to the nearest note of a scale"
-                            ))
-                            .on_disabled_hover_text(if recording_take.is_some() {
-                                "Not while recording"
-                            } else {
-                                "Analysing take…"
-                            });
-                        let l = format!("Snap {name} to a scale");
-                        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ready, &l));
-                        if r.clicked() {
+                        let why_not = if recording_take.is_some() {
+                            "Not while recording"
+                        } else {
+                            "Analysing take…"
+                        };
+                        if snap_button(ui, ready, &name, why_not) {
                             snap = Some(id);
                         }
                     }
-                    ui.horizontal(|ui| {
-                        let name = t.entry.name();
-                        if labeled_button(
-                            ui,
-                            can_listen && t.audio.is_some(),
-                            "▶",
-                            &format!("Listen to {name} alone with the backing"),
-                        ) {
-                            listen = Some(id);
-                        }
-                        if labeled_toggle(ui, &mut t.entry.muted, "M", format!("Mute {name}")) {
-                            changed.push(i);
-                        }
-                        if labeled_toggle(ui, &mut t.entry.soloed, "S", format!("Solo {name}")) {
-                            changed.push(i);
-                        }
-                        if labeled_toggle(
-                            ui,
-                            &mut t.entry.visible,
-                            "👁",
-                            format!("Show {name} contour"),
-                        ) {
-                            changed.push(i);
-                        }
-                        let mut vol = t.entry.volume_db;
-                        let r = ui.add(
-                            egui::Slider::new(&mut vol, -60.0..=6.0)
-                                .suffix(" dB")
-                                .show_value(true),
-                        );
-                        let label = format!("{} volume", t.entry.name());
-                        r.widget_info(|| WidgetInfo::labeled(WidgetType::Slider, true, &label));
-                        if r.changed() {
-                            t.entry.volume_db = vol;
-                            changed.push(i);
-                        }
-                        if labeled_button(
-                            ui,
-                            recording_take.is_none() && t.analysed && t.audio.is_some(),
-                            "♫",
-                            &format!("Make a harmony from {name}: a new take, pitch-shifted within the key"),
-                        ) {
-                            harmonise = Some(id);
-                        }
-                        if labeled_button(
-                            ui,
-                            recording_take != Some(id),
-                            "🗑",
-                            &format!("Delete {}", t.entry.name()),
-                        ) {
-                            delete = Some(id);
-                        }
-                    });
+                    let controls = RowControls {
+                        kind: RowKind::Take,
+                        listen_label: format!("Listen to {name} alone with the backing"),
+                        mute_label: format!("Mute {name}"),
+                        can_listen: can_listen && t.audio.is_some(),
+                        can_harmonise: ready,
+                        can_delete: recording_take != Some(id),
+                        delete_label: format!("Delete {name}"),
+                        name,
+                    };
+                    let e = &mut t.entry;
+                    let ev = row_controls(
+                        ui,
+                        &controls,
+                        RowMix {
+                            muted: &mut e.muted,
+                            soloed: &mut e.soloed,
+                            volume_db: &mut e.volume_db,
+                            visible: &mut e.visible,
+                        },
+                    );
+                    if ev.changed {
+                        changed.push(i);
+                    }
+                    if ev.soloed {
+                        solo = Some(Row::Take(id));
+                    }
+                    if ev.listen {
+                        listen = Some(id);
+                    }
+                    if ev.harmonise {
+                        harmonise = Some(id);
+                    }
+                    if ev.delete {
+                        delete = Some(id);
+                    }
                 });
         }
         if let Some(id) = select {
@@ -1034,6 +1226,9 @@ impl App {
         for i in changed {
             self.take_changed(i);
         }
+        if let Some(row) = solo {
+            self.solo_only(row);
+        }
         if let Some(id) = delete {
             self.confirm_delete = Some(id);
         }
@@ -1041,10 +1236,10 @@ impl App {
             self.listen_to_take(id);
         }
         if let Some(id) = harmonise {
-            self.open_harmony(id);
+            self.open_harmony(TakeSource::Take(id));
         }
         if let Some(id) = snap {
-            self.open_snap(id);
+            self.open_snap(TakeSource::Take(id));
         }
         if let Some(id) = tune {
             self.toggle_tune(id);
@@ -1307,15 +1502,92 @@ impl App {
             }
         }
 
+        if let Some(kind) = self.confirm_remove_source {
+            let (heading, text) = match kind {
+                SourceKind::Backing => (
+                    "Remove the backing track?",
+                    "Its audio is removed from the project. Takes stay. Import a backing track \
+                     again at any time.",
+                ),
+                SourceKind::Vocals => (
+                    "Remove the guide voice?",
+                    "Its audio, pitch line, phrases and phrase scores are removed from the \
+                     project. Takes, including those made from it, stay.",
+                ),
+            };
+            let r = egui::Modal::new(egui::Id::new("confirm-remove-source")).show(ctx, |ui| {
+                ui.heading(heading);
+                ui.label(text);
+                let mut choice = None;
+                ui.horizontal(|ui| {
+                    if ui.button("Remove").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        choice = Some(true);
+                    }
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        choice = Some(false);
+                    }
+                });
+                choice
+            });
+            match r.inner {
+                Some(true) => {
+                    self.confirm_remove_source = None;
+                    self.remove_source(kind);
+                }
+                Some(false) => self.confirm_remove_source = None,
+                None if r.should_close() => self.confirm_remove_source = None,
+                None => {}
+            }
+        }
+
+        if self.confirm_backing_tools {
+            let r = egui::Modal::new(egui::Id::new("confirm-backing-tools")).show(ctx, |ui| {
+                ui.heading("Pitch tools on the backing?");
+                ui.label(
+                    "The backing is a mix. Its pitch line follows the most prominent voice, if \
+                     any, so harmonies and tuning made from it may sound wrong.",
+                );
+                let mut choice = None;
+                ui.horizontal(|ui| {
+                    if ui.button("Turn on").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        choice = Some(true);
+                    }
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        choice = Some(false);
+                    }
+                });
+                choice
+            });
+            match r.inner {
+                Some(on) => {
+                    self.confirm_backing_tools = false;
+                    if on {
+                        self.set_pitch_tools(SourceKind::Backing, true);
+                    }
+                }
+                None if r.should_close() => self.confirm_backing_tools = false,
+                None => {}
+            }
+        }
+
         if let Some(d) = &mut self.harmony {
             let mut choice = None;
             let r = egui::Modal::new(egui::Id::new("harmony")).show(ctx, |ui| {
-                ui.heading(format!("Harmony from take {}", d.source));
-                ui.label(
-                    "A new take is made by pitch-shifting this one. Each note moves by the \
+                ui.heading(format!("Harmony from {}", d.source.object()));
+                ui.label(format!(
+                    "A new take is made by pitch-shifting {}. Each note moves by the \
                      interval within the key (a 3rd is 3 or 4 semitones, whichever stays in the \
-                     scale), keeping your timing, vibrato and tone.",
-                );
+                     scale), keeping the timing, vibrato and tone.",
+                    d.source.object()
+                ));
                 ui.add_space(6.0);
                 let was_chromatic = d.key.kind == ScaleKind::Chromatic;
                 scale_picker(ui, "harmony", &mut d.key, Some(d.detected));
@@ -1356,13 +1628,13 @@ impl App {
         if let Some(d) = &mut self.snap {
             let mut choice = None;
             let r = egui::Modal::new(egui::Id::new("snap")).show(ctx, |ui| {
-                ui.heading(format!("Snap take {} to a scale", d.source));
+                ui.heading(format!("Snap {} to a scale", d.source.object()));
                 ui.label(format!(
                     "Makes a new take where every sung note is pulled to the nearest note of the \
-                     scale. Take {} is kept as it is. Your vibrato and slides stay; only each \
+                     scale. {} is kept as it is. Vibrato and slides stay; only each \
                      note's pitch centre moves. Open the new take with Tune to move notes, split \
                      or join them, or change how strongly each one is corrected.",
-                    d.source
+                    d.source.subject()
                 ));
                 ui.add_space(6.0);
                 scale_picker(ui, "snap", &mut d.scale, Some(d.detected));

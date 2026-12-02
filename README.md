@@ -70,7 +70,8 @@ through your interface's direct monitoring.
 4. **Record** (R). Earlier takes play back while you record the next one; each keeps its contour
    on the plot in its own colour. The line under the transport says what **Play** plays. When you
    stop, the playhead goes back to where the take began, so Space replays it; **▶** on a take's row
-   plays just that take with the backing. While singing, the live line is coloured by deviation from the
+   plays just that take with the backing. See [Mixing the takes and the song](#mixing-the-takes-and-the-song)
+   for mute, solo and volume. While singing, the live line is coloured by deviation from the
    current note bar (in tune ≤ 20 ¢, near ≤ 50 ¢, off), with the numbers in the readout bar. A held
    note is drawn as one line: dropouts shorter than 50 ms are bridged.
 5. **Harmonise**: under *What to sing*, sing against the guide or one of your takes, at an
@@ -78,10 +79,39 @@ through your interface's direct monitoring.
 6. After each phrase, a **shape score** (cents) appears under it: how closely you followed the
    guide's movement, ignoring the transposition (RMS of the deviation minus its median).
 7. **Export…** writes `<project>-take-NNN.wav` (every take, mono) and `<project>-mixdown.wav`
-   (backing + audible takes, no guide), all 32-bit float, starting at song t=0 with the same
-   length — drop them at bar 1 in a DAW.
+   (the backing and the takes Play would play, at their volumes; never the guide), all 32-bit
+   float, starting at song t=0 with the same length — drop them at bar 1 in a DAW.
 
 Settings and takes are saved continuously; takes are written to disk while recording.
+
+## Mixing the takes and the song
+
+The **Takes** list starts with a row for the **Backing** and one for the **Guide voice** (the
+vocal stem), once imported. They have a take's controls: **▶** plays that source alone from the
+playhead, **M** mutes, **S** solos, the slider sets its volume, and **🗑** removes it from the
+project. G mutes and unmutes the guide voice. The rule is the same for every row:
+
+- One row is soloed at a time: **S** on a row turns off the solo on any other.
+- A muted row is never heard, soloed or not.
+- Soloing a take silences the other takes only: the backing and the guide voice keep playing
+  unless muted. So with take 3 soloed, **M** on take 3 leaves the backing alone.
+- Soloing the backing or the guide voice silences every take and the other source.
+
+The same rule applies to Play, recording, practice speeds and the exported mixdown. **▶** on a
+row ignores mute and solo. The line under the transport always says what Play plays.
+
+**Pitch tools** on a source row (off by default) adds the pitch controls a take has: **👁** shows
+or hides its pitch line on the plot, **♫** makes a harmony from it and **Snap to scale…** a
+tuned copy of it. Both make a new take that starts at song t=0, as long as the source and mono,
+labelled after it (`tuned guide voice · A minor`). The guide voice is already analysed. The
+backing is analysed when you first turn its pitch tools on (once, then cached). It is a mix, so
+its pitch line follows the loudest pitched part, if any, and what you make from it may sound
+wrong.
+
+**🗑** on a source row (after confirming) removes its audio from the project. Removing the
+guide voice also removes its pitch line, phrases and phrase scores until you import a stem
+again. Takes stay, including those made from the removed source. Projects saved before these
+rows existed open with the backing at 0 dB and the guide as it was.
 
 ## Tuning a take
 
@@ -144,7 +174,7 @@ is open.
 | , / . | practice speed slower / faster (50 · 60 · 75 · 100 %) |
 | ↑ / ↓ | transpose the target ±1 semitone |
 | S | snap guide to the note you're singing |
-| G | audible guide on/off |
+| G | mute / unmute the guide voice row |
 | Ctrl+E | export |
 | Delete | delete the selected take (asks first) |
 | Tab / Enter | move between controls / activate |

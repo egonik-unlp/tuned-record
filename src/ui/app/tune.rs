@@ -16,9 +16,9 @@ const HISTORY_CAP: usize = 200;
 const AUDITION_PRE_SECS: f32 = 0.1;
 const AUDITION_POST_SECS: f32 = 0.05;
 
-/// Choosing the scale to snap a take to.
+/// Choosing the scale to snap a take (or a source) to.
 pub struct SnapDialog {
-    pub source: u32,
+    pub source: TakeSource,
     pub scale: Scale,
     /// Key detected from the take, shown as the default.
     pub detected: Scale,
@@ -69,16 +69,12 @@ pub fn histories() -> HashMap<u32, TuneHistory> {
 impl App {
     // ---- snapping ---------------------------------------------------------------------------
 
-    /// Opens the snap dialog for a take, with the key detected from what was sung.
-    pub fn open_snap(&mut self, source: u32) {
-        let Some(t) = self
-            .session
-            .as_ref()
-            .and_then(|s| s.take_index(source).map(|i| &s.takes[i]))
-        else {
+    /// Opens the snap dialog for a take or a source, with the key detected from its pitch.
+    pub fn open_snap(&mut self, source: TakeSource) {
+        let Some(c) = self.session.as_ref().and_then(|s| s.source_contour(source)) else {
             return;
         };
-        match harmony::detect_key(&t.contour) {
+        match harmony::detect_key(c) {
             Some(key) => {
                 self.snap = Some(SnapDialog {
                     source,
@@ -86,7 +82,7 @@ impl App {
                     detected: key,
                 })
             }
-            None => self.error(format!("Take {source} has no sung notes to tune.")),
+            None => self.error(format!("{} has no sung notes to tune.", source.subject())),
         }
     }
 
@@ -96,15 +92,13 @@ impl App {
         if self.recording() {
             return;
         }
-        let Some(s) = &mut self.session else { return };
-        let Some(i) = s.take_index(d.source) else {
+        let Some((audio, contour, start_frame)) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.source_material(d.source))
+        else {
             return;
         };
-        let t = &s.takes[i];
-        let (Some(audio), true) = (t.audio.clone(), t.analysed) else {
-            return;
-        };
-        let (contour, start_frame) = (t.contour.clone(), t.entry.start_frame);
         let id = self.reserve_take_id();
         let Some(s) = &self.session else { return };
         let _ = self.jobs.send(Job::Tune {
@@ -118,8 +112,8 @@ impl App {
             project_dir: s.project.dir.clone(),
         });
         self.hint(format!(
-            "Tuning take {} → take {id} in {}…",
-            d.source,
+            "Tuning {} → take {id} in {}…",
+            d.source.name(),
             d.scale.name()
         ));
     }
@@ -413,7 +407,7 @@ impl App {
                 {
                     self.tune_audition = None;
                     if !self.playing() {
-                        self.listen_range(id, a.start, a.end);
+                        self.listen_range(Row::Take(id), a.start, a.end);
                     }
                 }
                 if self.tune.as_ref().is_none_or(|m| m.take != id) {
@@ -462,7 +456,7 @@ impl App {
             self.tune_audition = Some(a);
         } else {
             self.tune_audition = None;
-            self.listen_range(a.take, a.start, a.end);
+            self.listen_range(Row::Take(a.take), a.start, a.end);
         }
     }
 

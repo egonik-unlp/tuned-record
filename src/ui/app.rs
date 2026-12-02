@@ -14,7 +14,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Key, Modifiers};
 
 use super::plot::PlotView;
-use super::session::{Pass, Session, Stretched, TakeState, TuneState};
+use super::session::{Pass, Row, Session, Stretched, TakeState, TuneState};
 use crate::audio::engine::{Command, Engine, device_of};
 use crate::audio::latency::{click_track, residual_by_xcorr};
 use crate::audio::mixer::{Audio, Playback, Track};
@@ -30,7 +30,7 @@ use crate::pitch::note::{cents_between, hz_to_midi, midi_to_hz};
 use crate::project::export::ExportReport;
 use crate::project::takes::{self, DiskControl, DiskEvent};
 use crate::project::worker::{self, Job, SourceKind, StretchTicket, WorkerEvent};
-use crate::project::{Project, TakeEntry};
+use crate::project::{Project, SourceMix, TakeEntry, TakeSource};
 
 const LIVE_KEEP_SECS: i64 = 15;
 const SEEK_SECS: i64 = 5;
@@ -76,10 +76,11 @@ pub enum Calibration {
     Failed(String),
 }
 
-/// Listening to one take with the backing: the other takes and the guide are left out.
+/// Listening to one row (▶): a take with the backing, or a source alone. Mute and solo are
+/// bypassed.
 #[derive(Clone, Copy)]
 pub struct Audition {
-    pub take: u32,
+    pub what: Row,
     /// Stops the transport here.
     end: i64,
     /// Set once the engine reports playing, so a not-yet-started play isn't taken for a stop.
@@ -96,9 +97,9 @@ pub struct PendingSpeed {
     vocals: Option<Arc<Audio>>,
 }
 
-/// Choosing how to turn a take into a harmony.
+/// Choosing how to turn a take (or a source) into a harmony.
 pub struct HarmonyDialog {
-    pub source: u32,
+    pub source: TakeSource,
     pub key: Scale,
     /// Key detected from the take, shown as the suggestion.
     pub detected: Scale,
@@ -138,6 +139,10 @@ pub struct App {
     pub view: PlotView,
     pub selected_take: Option<u32>,
     pub confirm_delete: Option<u32>,
+    /// Removing a source from the project, waiting for confirmation.
+    pub confirm_remove_source: Option<SourceKind>,
+    /// Turning the backing's pitch tools on, waiting for the user to accept the warning.
+    pub confirm_backing_tools: bool,
     pub harmony: Option<HarmonyDialog>,
     pub snap: Option<SnapDialog>,
     /// Tune mode: the tuned take whose notes are edited on the plot.
@@ -205,6 +210,8 @@ impl App {
             view: PlotView::default(),
             selected_take: None,
             confirm_delete: None,
+            confirm_remove_source: None,
+            confirm_backing_tools: false,
             harmony: None,
             snap: None,
             tune: None,
@@ -376,20 +383,38 @@ impl App {
         };
         let (start, end) = (t.entry.start_frame, t.entry.start_frame + t.frames());
         self.listen_range(
-            id,
+            Row::Take(id),
             start - self.secs(PREROLL_SECS),
             end + self.secs(TAIL_SECS),
         );
     }
 
-    /// Plays song frames `[start, end)` of one take with the backing, then stops.
-    fn listen_range(&mut self, id: u32, start: i64, end: i64) {
-        if self.recording() || !self.transport_ready() || !self.speed.is_one() {
+    /// Plays a source alone, from the playhead (from the start once past its end) to its end.
+    pub fn listen_to_source(&mut self, kind: SourceKind) {
+        let Some(s) = &self.session else { return };
+        let frames = match kind {
+            SourceKind::Backing => s.backing.as_ref().map(|a| a.frames()),
+            SourceKind::Vocals => s.vocals.as_ref().map(|(a, _)| a.frames()),
+        };
+        let Some(end) = frames.map(|f| f as i64) else {
+            return;
+        };
+        let pos = self.song_pos();
+        let start = if pos < end { pos } else { 0 };
+        self.listen_range(Row::Source(kind), start, end);
+    }
+
+    /// Plays song frames `[start, end)` of one row as ▶ does (see [`Row`]), then stops. Takes
+    /// play at 100 % only.
+    fn listen_range(&mut self, what: Row, start: i64, end: i64) {
+        let full_speed_only = matches!(what, Row::Take(_));
+        if self.recording() || !self.transport_ready() || (full_speed_only && !self.speed.is_one())
+        {
             return;
         }
         self.send(Command::Stop);
         self.audition = Some(Audition {
-            take: id,
+            what,
             end,
             started: false,
         });
@@ -526,10 +551,10 @@ impl App {
     }
 
     fn current_playback(&self) -> Playback {
-        let audition = self.audition.map(|a| a.take);
+        let listen = self.audition.map(|a| a.what);
         self.session
             .as_ref()
-            .map(|s| s.playback(audition, self.speed))
+            .map(|s| s.playback(listen, self.speed))
             .unwrap_or_default()
     }
 
@@ -713,12 +738,104 @@ impl App {
         }
     }
 
+    /// Mutes or unmutes the guide voice row (G).
     pub fn toggle_guide(&mut self) {
         if let Some(s) = &mut self.session {
             s.project.manifest.guide.audible ^= true;
             s.mark_dirty();
             self.push_playback();
         }
+    }
+
+    // ---- source rows ------------------------------------------------------------------------
+
+    /// Applies a source row's new settings (mute, solo, volume, contour shown).
+    pub fn set_source_mix(&mut self, kind: SourceKind, mix: SourceMix) {
+        let Some(s) = &mut self.session else { return };
+        s.project.manifest.set_source_mix(kind, mix);
+        s.mark_dirty();
+        self.push_playback();
+        self.analyse_backing_if_needed();
+    }
+
+    /// S turned on for a row: it becomes the only soloed row.
+    pub fn solo_only(&mut self, row: Row) {
+        let Some(s) = &mut self.session else { return };
+        s.solo_only(row);
+        self.push_playback();
+    }
+
+    /// The Pitch tools switch: turning on the backing's asks first (it is a mix).
+    pub fn request_pitch_tools(&mut self, kind: SourceKind, on: bool) {
+        if on && kind == SourceKind::Backing {
+            self.confirm_backing_tools = true;
+            return;
+        }
+        self.set_pitch_tools(kind, on);
+    }
+
+    pub fn set_pitch_tools(&mut self, kind: SourceKind, on: bool) {
+        let Some(s) = &self.session else { return };
+        let mix = SourceMix {
+            pitch_tools: on,
+            ..s.project.manifest.source_mix(kind)
+        };
+        self.set_source_mix(kind, mix);
+    }
+
+    /// Starts the backing's analysis when its pitch tools are on and its contour is not here
+    /// (the job reads it from the cache when it can).
+    fn analyse_backing_if_needed(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        if !s.project.manifest.backing_mix.pitch_tools
+            || s.backing_contour.is_some()
+            || s.analysing_backing
+        {
+            return;
+        }
+        let (Some(audio), Some(src)) = (&s.backing, &s.project.manifest.backing) else {
+            return;
+        };
+        s.analysing_backing = true;
+        let _ = self.jobs.send(Job::AnalyseBacking {
+            audio: audio.clone(),
+            source: s.project.path(&src.file),
+            cache: s.project.backing_cache(),
+            rate: s.rate(),
+        });
+    }
+
+    /// Takes a source out of the project (after the user confirmed). Takes stay, including those
+    /// made from it.
+    pub fn remove_source(&mut self, kind: SourceKind) {
+        if self.recording() {
+            return;
+        }
+        let Some(s) = &mut self.session else { return };
+        if let Err(e) = s.remove_source(kind) {
+            self.error(format!("Could not remove the {}: {e:#}", kind.label()));
+            return;
+        }
+        if self.audition.is_some_and(|a| a.what == Row::Source(kind)) {
+            self.send(Command::Stop);
+        }
+        let from = TakeSource::Track(kind);
+        if self.harmony.as_ref().is_some_and(|d| d.source == from) {
+            self.harmony = None;
+        }
+        if self.snap.as_ref().is_some_and(|d| d.source == from) {
+            self.snap = None;
+        }
+        if self.speed.is_one() && self.pending_speed.is_none() {
+            self.push_playback();
+        } else {
+            self.reset_speed();
+        }
+        self.pass.reset();
+        self.hint(format!(
+            "The {} was removed. Import one again from the Guide panel.",
+            kind.label()
+        ));
     }
 
     /// Song frame a live point is compared at: where it was sung while playing, else the playhead.
@@ -880,7 +997,7 @@ impl App {
                 if self.selected_take == Some(id) {
                     self.selected_take = None;
                 }
-                if self.audition.is_some_and(|a| a.take == id) {
+                if self.audition.is_some_and(|a| a.what == Row::Take(id)) {
                     self.send(Command::Stop);
                 }
                 self.forget_tune(id);
@@ -890,16 +1007,12 @@ impl App {
         }
     }
 
-    /// Opens the harmony dialog for a take, with the key detected from what was sung.
-    pub fn open_harmony(&mut self, source: u32) {
-        let Some(t) = self
-            .session
-            .as_ref()
-            .and_then(|s| s.take_index(source).map(|i| &s.takes[i]))
-        else {
+    /// Opens the harmony dialog for a take or a source, with the key detected from its pitch.
+    pub fn open_harmony(&mut self, source: TakeSource) {
+        let Some(c) = self.session.as_ref().and_then(|s| s.source_contour(source)) else {
             return;
         };
-        match harmony::detect_key(&t.contour) {
+        match harmony::detect_key(c) {
             Some(key) => {
                 self.harmony = Some(HarmonyDialog {
                     source,
@@ -908,7 +1021,10 @@ impl App {
                     steps: key.default_harmony_steps(),
                 })
             }
-            None => self.error(format!("Take {source} has no sung notes to harmonise.")),
+            None => self.error(format!(
+                "{} has no sung notes to harmonise.",
+                source.subject()
+            )),
         }
     }
 
@@ -918,15 +1034,13 @@ impl App {
         if self.recording() {
             return;
         }
-        let Some(s) = &mut self.session else { return };
-        let Some(i) = s.take_index(d.source) else {
+        let Some((audio, contour, start_frame)) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.source_material(d.source))
+        else {
             return;
         };
-        let t = &s.takes[i];
-        let (Some(audio), true) = (t.audio.clone(), t.analysed) else {
-            return;
-        };
-        let (contour, start_frame) = (t.contour.clone(), t.entry.start_frame);
         let id = self.reserve_take_id();
         let s = self.session.as_ref().unwrap();
         let _ = self.jobs.send(Job::Harmonise {
@@ -941,9 +1055,9 @@ impl App {
             project_dir: s.project.dir.clone(),
         });
         self.hint(format!(
-            "Making take {id}: {} take {} in {}…",
+            "Making take {id}: {} {} in {}…",
             d.key.steps_name(d.steps),
-            d.source,
+            d.source.name(),
             d.key.name()
         ));
     }
@@ -1330,6 +1444,7 @@ impl App {
                         _ => {}
                     }
                     self.install_session(s);
+                    self.analyse_backing_if_needed();
                 }
                 WorkerEvent::Imported {
                     kind,
@@ -1342,6 +1457,8 @@ impl App {
                         SourceKind::Backing => {
                             s.project.manifest.backing = Some(source);
                             s.backing = Some(audio);
+                            s.backing_contour = None;
+                            s.analysing_backing = false;
                         }
                         SourceKind::Vocals => {
                             s.project.manifest.vocals = Some(source);
@@ -1359,6 +1476,7 @@ impl App {
                     if let Some(err) = s.save_now() {
                         self.error(err);
                     }
+                    self.analyse_backing_if_needed();
                     if self.speed.is_one() && self.pending_speed.is_none() {
                         self.push_playback();
                     } else {
@@ -1371,8 +1489,22 @@ impl App {
                     }
                 }
                 WorkerEvent::ReferenceReady(c) => {
-                    if let Some(s) = &mut self.session {
+                    // Not for a stem removed or replaced meanwhile.
+                    if let Some(s) = &mut self.session
+                        && s.vocals.as_ref().is_some_and(|(_, h)| *h == c.source_hash)
+                    {
                         s.set_reference(c);
+                    }
+                }
+                WorkerEvent::BackingAnalysed { audio, result } => {
+                    let Some(s) = &mut self.session else { continue };
+                    if !s.backing.as_ref().is_some_and(|b| Arc::ptr_eq(b, &audio)) {
+                        continue; // removed or replaced meanwhile
+                    }
+                    s.analysing_backing = false;
+                    match result {
+                        Ok(c) => s.backing_contour = Some(c),
+                        Err(e) => self.error(e),
                     }
                 }
                 WorkerEvent::TakeLoaded { id, audio } => {
@@ -1471,6 +1603,8 @@ impl App {
 
     pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.confirm_delete.is_some()
+            || self.confirm_remove_source.is_some()
+            || self.confirm_backing_tools
             || self.export.is_some()
             || self.calibration.is_some()
             || self.harmony.is_some()
