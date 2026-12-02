@@ -40,6 +40,7 @@ use tuned_record::project::export::{ExportInput, export};
 use tuned_record::project::takes::{DiskControl, DiskEvent, spawn_disk_thread, take_path};
 
 fn main() {
+    println!("{}", tuned_record::BUILD_ID);
     #[cfg(target_os = "linux")]
     tuned_record::audio::engine::request_low_latency();
     let physical = std::env::args().any(|a| a == "--physical");
