@@ -27,6 +27,12 @@ Signalsmith Stretch (MIT, C++), compiled during the build.
 ./target/release/tuned-record ~/songs/foo  # open a project folder directly
 ```
 
+To have it in the application menu, with its icon, run `scripts/install-linux.sh`: it builds the
+release and installs it for your user (`~/.local/bin`, `~/.local/share/applications` and the icon
+theme in `~/.local/share/icons`; no root). Run it again after a pull to update;
+`--uninstall` removes it and leaves projects and settings alone. The icon is drawn by code in
+`assets/icon/source` (see its README).
+
 Without `pipewire-jack` the app starts but shows an "audio off" error.
 The top bar shows the devices in use (🎤 input, 🔊 output); click it to pick the microphone channel
 and the output device. The choice is remembered and reconnected whenever the device is present.

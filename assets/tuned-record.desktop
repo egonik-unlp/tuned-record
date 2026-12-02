@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=tuned-record
+Comment=Sing over songs and see your pitch live
+Exec=tuned-record
+Icon=tuned-record
+StartupWMClass=tuned-record
+Categories=AudioVideo;Audio;Music;
+Keywords=pitch;singing;vocal;record;tuning;harmony;
+Terminal=false

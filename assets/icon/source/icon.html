@@ -1,0 +1,383 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>tuned-record icon</title>
+<!--
+  The app icon's source, drawn in crayon by code. Open it in a browser to see it, or let render.sh
+  take a screenshot of it and turn that into every size the app uses.
+
+  The look takes its cues from the sleeve of Laurent Garnier's Unreasonable Behaviour (2000,
+  illustrated by Seb Jarnot): a creature too big for the frame, one eye staring and one narrowed
+  over a clenched grin, all in loose wax crayon on paper. The eyes and teeth are paper the crayon
+  left alone, ringed by heavy strokes and a little blue pencil.
+
+  How the crayon is made: every mark goes on a wax layer as a few streaky sub-lines (a crayon's
+  blunt tip), then the paper's tooth is erased out of the whole layer at once, so the wax skips the
+  same grain everywhere, and the layer is laid on the paper.
+
+  Options, after the file name: ?v=leer (study), ?size=1024 (pixels), ?p=sleeve (crayon set).
+  The random strokes come from a fixed seed, so the same options always draw the same icon.
+-->
+<style>html, body { margin: 0; background: transparent; } canvas { display: block; }</style>
+<body>
+<script>
+  // ---- Crayons: `heat` runs from the light core to the dark rims ----
+  const PALETTES = {
+    sleeve: { paper: '#f4f2ec', heat: ['#f8d55e', '#f6bd3e', '#f3a02a', '#f0851f', '#ea661b', '#df431c', '#cf2c1a', '#b51f16', '#8f1912'],
+              pencil: '#4a4f5c', blue: '#7fa6d6', bite: '#5a1512', teeth: '#f1df8a' },
+    tuned:  { paper: '#f3f4ee', heat: ['#e3ec7c', '#c6e15c', '#a3d655', '#7ccd5a', '#4cc95f', '#33ab4f', '#268c41', '#1d7334', '#145726'],
+              pencil: '#4a4f5c', blue: '#7fa6d6', bite: '#123d1c', teeth: '#e3ec7c' },
+  };
+
+  // A seeded random source, so every drawing comes out the same on every load.
+  function rng(seed) {
+    return () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const circle = (cx, cy, r) => { const p = new Path2D(); p.arc(cx, cy, r, 0, Math.PI * 2); return p; };
+  const oval = (cx, cy, rx, ry, rot = 0) => { const p = new Path2D(); p.ellipse(cx, cy, rx, ry, rot, 0, Math.PI * 2); return p; };
+  const box = (x, y, w, h, r = 3) => { const p = new Path2D(); p.roundRect(x, y, w, h, r); return p; };
+  const poly = (pts) => { const p = new Path2D(); pts.forEach(([x, y], i) => (i ? p.lineTo(x, y) : p.moveTo(x, y))); p.closePath(); return p; };
+  const union = (...paths) => { const p = new Path2D(); paths.forEach((q) => p.addPath(q)); return p; };
+  const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+  const TILE = box(3, 3, 94, 94, 16);
+
+  const onOval = (cx, cy, rx, ry, rot, a) => {
+    const x = Math.cos(a) * rx, y = Math.sin(a) * ry;
+    return [cx + x * Math.cos(rot) - y * Math.sin(rot), cy + x * Math.sin(rot) + y * Math.cos(rot)];
+  };
+  // An ellipse's outline as a hand would draw it: the radius wanders a little.
+  const wobblyOval = (R, cx, cy, rx, ry, rot = 0, n = 40, wob = 0.06) => {
+    const k = Array.from({ length: 4 }, () => [R() * 6.28, (R() - 0.5) * wob]);
+    return Array.from({ length: n }, (_, i) => {
+      const a = (i / n) * Math.PI * 2;
+      const f = 1 + k.reduce((s, [ph, amp], j) => s + amp * Math.sin(a * (j + 2) + ph), 0);
+      return onOval(cx, cy, rx * f, ry * f, rot, a);
+    });
+  };
+  const quad = ([x0, y0], [cx, cy], [x1, y1], n = 7) => Array.from({ length: n + 1 }, (_, i) => {
+    const t = i / n, u = 1 - t;
+    return [u * u * x0 + 2 * u * t * cx + t * t * x1, u * u * y0 + 2 * u * t * cy + t * t * y1];
+  });
+
+  // ---- Paper ----
+
+  /**
+   * The paper's tooth: a height from valley (0) to peak (1) at a few scales, fine grain, fibres and
+   * soft blotches, in a tile that repeats without seams.
+   */
+  const GRAIN = 256;
+  const toothTile = (() => {
+    const R = rng(4242), c = document.createElement('canvas'); c.width = c.height = GRAIN;
+    const g = c.getContext('2d'); g.fillStyle = '#808080'; g.fillRect(0, 0, GRAIN, GRAIN);
+    for (const [res, weight] of [[256, 0.6], [110, 0.35], [24, 0.12]]) {
+      const o = document.createElement('canvas'); o.width = o.height = res;
+      const og = o.getContext('2d'), im = og.createImageData(res, res);
+      for (let i = 0; i < res * res; i++) { const v = R() * 255; im.data[i * 4] = im.data[i * 4 + 1] = im.data[i * 4 + 2] = v; im.data[i * 4 + 3] = 255; }
+      og.putImageData(im, 0, 0);
+      g.globalAlpha = weight; g.imageSmoothingEnabled = true;
+      for (const dx of [-1, 0, 1]) for (const dy of [-1, 0, 1]) g.drawImage(o, dx * GRAIN, dy * GRAIN, GRAIN, GRAIN);   // wraps the edges
+    }
+    const d = g.getImageData(0, 0, GRAIN, GRAIN).data, h = new Float32Array(GRAIN * GRAIN);
+    let mean = 0; for (let i = 0; i < h.length; i++) { h[i] = d[i * 4] / 255; mean += h[i]; } mean /= h.length;
+    let sd = 0; for (let i = 0; i < h.length; i++) sd += (h[i] - mean) ** 2; sd = Math.sqrt(sd / h.length) || 1;
+    for (let i = 0; i < h.length; i++) h[i] = 0.5 + (h[i] - mean) / sd * 0.2;
+    return h;
+  })();
+
+  /**
+   * A crayon colour as the paper takes it: wax on the peaks of the tooth, the valleys left white.
+   * The harder the press (0 to 1), the deeper into the valleys it reaches. The grain is fixed to
+   * the paper, so every colour skips the same valleys, as on a real sheet.
+   */
+  const grains = new Map();
+  function grain(ctx, color, press) {
+    const level = press < 0.45 ? 0 : press < 0.75 ? 1 : 2, key = color + level;
+    if (!grains.has(key)) {
+      const cut = [0.62, 0.76, 0.88][level];   // the share of the paper this press covers, as a height
+      const c = document.createElement('canvas'); c.width = c.height = GRAIN;
+      const g = c.getContext('2d'); g.fillStyle = color; g.fillRect(0, 0, GRAIN, GRAIN);
+      const im = g.getImageData(0, 0, GRAIN, GRAIN);
+      for (let i = 0; i < toothTile.length; i++) im.data[i * 4 + 3] = 255 * smooth((cut - (1 - toothTile[i])) / 0.06 + 0.5);
+      g.putImageData(im, 0, 0);
+      grains.set(key, ctx.createPattern(c, 'repeat'));
+    }
+    const p = grains.get(key);
+    p.setTransform(new DOMMatrix([1 / ctx._s, 0, 0, 1 / ctx._s, 0, 0]));   // one grain pixel per screen pixel
+    return p;
+  }
+
+  // ---- Wax ----
+
+  /**
+   * One crayon mark along a polyline: a few thin parallel streaks across its width, each pressed
+   * a little harder or softer, the way a blunt wax tip drags. The paper tooth comes later.
+   */
+  function wax(ctx, R, color, pts, w, al = 0.9) {
+    const sub = clamp(Math.round(w / 0.3), 1, 5);
+    ctx.save(); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    for (let k = 0; k < sub; k++) {
+      const o = (sub > 1 ? (k / (sub - 1) - 0.5) * w * 0.8 : 0) + (R() - 0.5) * w * 0.15;
+      const trimA = R() < 0.4 ? 1 : 0, trimB = R() < 0.4 ? pts.length - 2 : pts.length - 1;   // streaks start and end unevenly
+      ctx.beginPath();
+      for (let i = trimA; i <= trimB; i++) {
+        const [x, y] = pts[i], [ax, ay] = pts[Math.max(0, i - 1)], [bx, by] = pts[Math.min(pts.length - 1, i + 1)];
+        let nx = ay - by, ny = bx - ax; const m = Math.hypot(nx, ny) || 1; nx /= m; ny /= m;
+        const px = x + nx * o + (R() - 0.5) * 0.12, py = y + ny * o + (R() - 0.5) * 0.12;
+        i === trimA ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+      }
+      ctx.lineWidth = (w / sub) * (1.1 + R() * 0.9);
+      const press = al * (0.35 + R() * 0.65);
+      ctx.strokeStyle = grain(ctx, color, press);
+      ctx.globalAlpha = 0.75 + 0.25 * press;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /** Back-and-forth crayon filling a shape, as you'd colour in a small area. */
+  function hatch(ctx, R, colors, shape, [x0, y0, x1, y1], { angle = 0.9, step = 1.1, w = 1.4, al = 0.9 } = {}) {
+    ctx.save(); ctx.clip(shape);
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, r = Math.hypot(x1 - x0, y1 - y0) / 2 + 2;
+    const ux = Math.cos(angle), uy = Math.sin(angle), vx = -uy, vy = ux;
+    for (let d = -r; d < r; d += step * (0.7 + R() * 0.6)) {
+      const a = [cx + vx * d - ux * r, cy + vy * d - uy * r], b = [cx + vx * d + ux * r, cy + vy * d + uy * r];
+      const mid = [(a[0] + b[0]) / 2 + (R() - 0.5) * 2, (a[1] + b[1]) / 2 + (R() - 0.5) * 2];
+      wax(ctx, R, colors[Math.floor(R() * colors.length)], quad(a, mid, b, 10), w, al);
+    }
+    ctx.restore();
+  }
+
+  /**
+   * Heavy crayon along an outline: short strokes laid along it, pushed a little outward
+   * (`push(x, y)` is the outward unit vector there), the way a rim gets gone over again and again.
+   */
+  function rim(ctx, R, colors, pts, { closed = true, n = 40, w = [1.4, 2.6], out = [-0.3, 1.8], push, al = 0.9, weight = () => 1 } = {}) {
+    const N = pts.length;
+    for (let k = 0, tries = 0; k < n && tries < n * 10; tries++) {
+      // `weight(u)`, u from 0 to 1 along the outline, says how hard the hand bore down there.
+      const i0 = Math.floor(R() * (closed ? N : N - 3)), wt = weight(i0 / N);
+      if (R() > wt) continue;
+      k++;
+      const len = 5 + Math.floor(R() * 12), o = (out[0] + R() * (out[1] - out[0])) * (0.4 + 0.6 * wt);
+      const seg = [];
+      for (let j = 0; j <= len; j++) {
+        const i = closed ? (i0 + j) % N : Math.min(N - 1, i0 + j);
+        const [x, y] = pts[i], [px, py] = push(x, y);
+        seg.push([x + px * o + (R() - 0.5) * 0.4, y + py * o + (R() - 0.5) * 0.4]);
+      }
+      wax(ctx, R, colors[Math.floor(R() * colors.length)], seg, (w[0] + R() * (w[1] - w[0])) * (0.6 + 0.4 * wt), al);
+    }
+  }
+  const awayFrom = (cx, cy) => (x, y) => { const m = Math.hypot(x - cx, y - cy) || 1; return [(x - cx) / m, (y - cy) / m]; };
+
+  /** A pencil line: thin, light, broken where the point skipped, never quite closed. */
+  function pencil(ctx, R, color, pts, { w = 0.5, passes = 1, al = 0.75, closed = false } = {}) {
+    for (let k = 0; k < passes; k++) {
+      let list = closed ? [...pts, pts[0], pts[1]] : pts;
+      const a = Math.floor(R() * 2), b = list.length - Math.floor(R() * 2);
+      list = list.slice(a, b).map(([x, y]) => [x + (R() - 0.5) * 0.5, y + (R() - 0.5) * 0.5]);
+      let run = [];
+      for (const p of list) {
+        run.push(p);
+        if (run.length > 4 && R() < 0.08) { wax(ctx, R, color, run, w, al); run = []; }   // the point lifts for a moment
+      }
+      if (run.length > 1) wax(ctx, R, color, run, w, al);
+    }
+  }
+
+  /** A back-and-forth scribble: a few sweeps along angle a, each a little to the side of the last. */
+  function scribble(R, x, y, a, L, sweeps, gap) {
+    const ux = Math.cos(a), uy = Math.sin(a), vx = -uy, vy = ux, pts = [];
+    for (let j = 0; j < sweeps; j++) {
+      const off = (j - (sweeps - 1) / 2) * gap + (R() - 0.5) * gap * 0.4, d = j % 2 ? -1 : 1, l = L * (0.75 + R() * 0.25) / 2;
+      const a0 = [x - ux * l * d + vx * off, y - uy * l * d + vy * off], a1 = [x + ux * l * d + vx * off, y + uy * l * d + vy * off];
+      pts.push(...quad(a0, [(a0[0] + a1[0]) / 2 + vx * (R() - 0.5) * 1.5, (a0[1] + a1[1]) / 2 + vy * (R() - 0.5) * 1.5], a1, 6));
+    }
+    return pts;
+  }
+
+  /**
+   * Fur: crayon strokes inside `shape` but not in `holes`, each flowing the way `dir(x, y)` points,
+   * coloured by `heat(x, y)` (0: core, 1: rims). Some run past the edge, the way a fast hand does.
+   */
+  function fur(ctx, R, pal, shape, holes, { bbox = [0, 0, 100, 100], dir, heat, n, len = [10, 34], w = [0.45, 1.1], spill = 0.08 }) {
+    const keep = new Path2D(); keep.rect(-10, -10, 120, 120); if (holes) keep.addPath(holes);
+    const [x0, y0, x1, y1] = bbox, inside = [], outside = [];
+    for (let tries = 0; inside.length + outside.length < n && tries < n * 30; tries++) {
+      const x = x0 + R() * (x1 - x0), y = y0 + R() * (y1 - y0);
+      if (!ctx.isPointInPath(shape, x * ctx._s, y * ctx._s)) continue;
+      if (holes && ctx.isPointInPath(holes, x * ctx._s, y * ctx._s)) continue;
+      const a = dir(x, y) + (R() - 0.5) * 0.6 + (R() < 0.22 ? 0.9 : 0), L = len[0] + R() * (len[1] - len[0]);
+      const h = clamp(heat(x, y) + (R() - 0.5) * 0.3);
+      const i = clamp(Math.round(h * (pal.heat.length - 1) + (R() - 0.5) * 1.6), 0, pal.heat.length - 1);
+      const dx = Math.cos(a) * L / 2, dy = Math.sin(a) * L / 2, bend = (R() - 0.5) * L * 0.4;
+      const s = { pts: R() < 0.3 ? scribble(R, x, y, a, L * 0.7, 2 + Math.floor(R() * 3), 0.7 + R() * 0.8)
+                              : quad([x - dx, y - dy], [x - dy / L * bend * 2, y + dx / L * bend * 2], [x + dx, y + dy]),
+                  w: w[0] + R() * (w[1] - w[0]), c: pal.heat[i], al: 0.55 + R() * 0.45 };
+      (R() < spill ? outside : inside).push(s);
+    }
+    ctx.save(); ctx.clip(keep, 'evenodd');
+    // Strokes start inside the shape but end wherever the hand stopped: the edge is where they run out.
+    inside.forEach((s) => wax(ctx, R, s.c, s.pts, s.w, s.al));
+    outside.forEach((s) => wax(ctx, R, s.c, s.pts, s.w, s.al));
+    ctx.restore();
+  }
+
+  // ---- The face ----
+
+  /** A staring eye: where the crayon stopped, ringed by heavy dark red, a blue pencil line inside. */
+  const starEye = (R, cx, cy, rx, ry, rot = 0) => {
+    const edge = wobblyOval(R, cx, cy, rx, ry, rot, 44, 0.07);
+    return { hole: poly(edge), draw(ctx, R, pal) {
+      const H = pal.heat, n = H.length;
+      const weight = (u) => 0.25 + 0.75 * Math.max(0.5 + 0.5 * Math.cos(2 * Math.PI * (u - 0.64)), 0.5 + 0.5 * Math.cos(2 * Math.PI * (u - 0.27))) ** 2;
+      rim(ctx, R, [H[n - 1], H[n - 2], H[n - 1]], edge, { n: 85, w: [0.5, 1.4], out: [0, 3.2], push: awayFrom(cx, cy), weight });
+      rim(ctx, R, [H[n - 3], H[n - 4]], edge, { n: 40, w: [0.4, 0.9], out: [2.2, 5], push: awayFrom(cx, cy), al: 0.8, weight });
+      const inner = wobblyOval(R, cx, cy, rx * 0.93, ry * 0.91, rot, 40, 0.03);
+      pencil(ctx, R, pal.blue, inner.slice(0, 34), { w: 0.4, al: 0.5 });
+    } };
+  };
+
+  /** A narrowed eye: a sliver of paper under a heavy lid. */
+  const narrowEye = (R, cx, cy, rx, ry, rot = 0) => {
+    const lid = Array.from({ length: 19 }, (_, i) => onOval(cx, cy, rx, ry * 0.28, rot, Math.PI + (i / 18) * Math.PI));
+    const low = Array.from({ length: 19 }, (_, i) => onOval(cx, cy, rx, ry, rot, (i / 18) * Math.PI)).reverse();
+    const sliver = [...lid, ...low.slice(1, -1)];
+    const up = onOval(0, 0, 0, 1, rot, -Math.PI / 2);
+    return { hole: poly(sliver), draw(ctx, R, pal) {
+      const H = pal.heat, n = H.length;
+      rim(ctx, R, [H[n - 1], H[n - 2]], lid, { closed: false, n: 80, w: [0.5, 1.3], out: [0, 3.4], push: () => up });
+      rim(ctx, R, [H[n - 2], H[n - 3]], low, { closed: false, n: 30, w: [0.4, 0.9], out: [0, 1.4], push: () => [-up[0], -up[1]] });
+      pencil(ctx, R, pal.blue, low.slice(2, -2).map(([x, y]) => [x, y - 0.6]), { w: 0.4, al: 0.5 });
+    } };
+  };
+
+  /**
+   * A clenched grin from x0 to x1: `mid(t)` is its centre line and `H` its half-height. The teeth
+   * are paper; they meet along a dark zigzag that follows `bite(t)`. `open(t)` parts them.
+   */
+  const grin = (R, { x0, x1, mid, H, bite = () => 0, open = () => 0, tooth = 5, n = 60 }) => {
+    const T = Array.from({ length: n + 1 }, (_, i) => i / n), X = (t) => x0 + (x1 - x0) * t;
+    const h = (t) => H * Math.pow(Math.sin(Math.PI * t), 0.55);
+    const up = T.map((t) => [X(t), mid(t) - h(t)]), lo = T.map((t) => [X(t), mid(t) + h(t)]);
+    const m = Math.round((x1 - x0) / (tooth / 2)), top = [], bot = [];
+    for (let i = 0; i <= m; i++) {
+      const t = i / m, b = mid(t) + bite(t), a = Math.min(h(t) * 0.7, 3.4) * (0.45 + R() * 1.0), g = open(t) * h(t);
+      top.push([X(t) + (R() - 0.5) * 1.4, i % 2 ? b + a * 0.5 - g : b - a - g]);
+      bot.push([X(t) + (R() - 0.5) * 1.4, i % 2 ? b + a + g : b - a * 0.5 + g]);
+    }
+    const band = poly([...up, ...lo.slice().reverse()]), zig = poly([...top, ...bot.slice().reverse()]);
+    return { hole: band, band, line: T.map((t) => [X(t), mid(t) + bite(t)]), draw(ctx, R, pal) {
+      const Hh = pal.heat, nn = Hh.length;
+      ctx.save(); ctx.clip(band);
+      // A few yellowed teeth, coloured in lightly.
+      for (let k = 0; k < 6; k++) {
+        const t = 0.12 + R() * 0.76, cx = X(t), cy = mid(t) + (R() < 0.5 ? -1 : 1) * h(t) * 0.5;
+        hatch(ctx, R, [pal.teeth], oval(cx, cy, tooth * 0.5, h(t) * 0.45), [cx - 3, cy - 4, cx + 3, cy + 4], { step: 0.9, w: 1, al: 0.6 });
+      }
+      // Where the teeth meet: dark wax, coloured in, edges gone over.
+      hatch(ctx, R, [pal.bite, Hh[nn - 1]], zig, [x0, Math.min(...top.map((p) => p[1])) - 2, x1, Math.max(...bot.map((p) => p[1])) + 2], { angle: 1.25, step: 0.45, w: 0.8 });
+      wax(ctx, R, pal.bite, top, 0.7, 0.8); wax(ctx, R, pal.bite, bot, 0.7, 0.8);
+      // Tooth edges in blue pencil, back from some tips to the lips.
+      for (let i = 0; i <= m; i += 2) {
+        const t = i / m;
+        if (R() < 0.75) pencil(ctx, R, pal.blue, [top[i], [X(t) + (R() - 0.5), mid(t) - h(t)]], { w: 0.3, al: 0.45 });
+        if (bot[i + 1] && R() < 0.75) pencil(ctx, R, pal.blue, [bot[i + 1], [X((i + 1) / m) + (R() - 0.5), mid((i + 1) / m) + h((i + 1) / m)]], { w: 0.3, al: 0.45 });
+      }
+      ctx.restore();
+      pencil(ctx, R, pal.blue, up.map(([x, y]) => [x, y + 0.5]), { w: 0.4, al: 0.5 });
+      pencil(ctx, R, pal.blue, lo.map(([x, y]) => [x, y - 0.5]), { w: 0.4, al: 0.5 });
+      // Thick lips, gone over and over.
+      rim(ctx, R, [Hh[nn - 1], Hh[nn - 2], Hh[nn - 3]], up, { closed: false, n: 130, w: [0.45, 1.1], out: [0, 2.8], push: () => [0, -1] });
+      rim(ctx, R, [Hh[nn - 1], Hh[nn - 2], Hh[nn - 3]], lo, { closed: false, n: 110, w: [0.45, 1.0], out: [0, 2.4], push: () => [0, 1] });
+    } };
+  };
+  /** A crease where the cheek bunches at a grin's corner. */
+  const crease = (ctx, R, pal, pts) => { for (let k = 0; k < 3; k++) wax(ctx, R, pal.heat[pal.heat.length - 1 - k % 2], pts.map(([x, y]) => [x + (R() - 0.5) * 0.8, y + (R() - 0.5) * 0.8]), 0.9); };
+
+  // ---- The sung pitch ----
+  const smooth = (u) => (u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u));
+  /** As an offset for a bite line: a scoop, a held note, a glide, vibrato, a glide up. */
+  const sungOffset = (amp) => (t) => -amp * (smooth((t - 0.28) / 0.08) + smooth((t - 0.6) / 0.08) - 0.9)
+    + (t > 0.4 && t < 0.56 ? 0.35 * amp * Math.sin((t - 0.4) / 0.16 * Math.PI * 3) : 0)
+    + (t < 0.12 ? amp * 0.8 * (1 - smooth(t / 0.12)) : 0);
+  /** As a line from (x, y), w wide and h tall. */
+  const sungPoints = (x, y, w, h, n = 80) => Array.from({ length: n + 1 }, (_, i) => {
+    const t = i / n; return [x + w * t, y + sungOffset(h / 2)(t) - h / 2 * 0.9 + h * 0.45];
+  });
+
+  // ---- The studies. ?v=<id> picks one; the first is the app icon. ----
+  const ICONS = [
+  { id: 'belt', seed: 62, name: 'Belting through a grin', idea: 'The same leer, but the grin parts in the middle on a note, and the sung line runs through the gap.',
+    draw(ctx, R, pal) {
+      const eyeA = starEye(R, 36, 30, 18, 13.5, -0.2), eyeB = narrowEye(R, 76, 20, 11, 6, -0.4);
+      const mouth = grin(R, { x0: 8, x1: 95, H: 10, mid: (t) => 80 - 12 * t - 16 * Math.pow(2 * t - 1, 2),
+        open: (t) => 0.55 * Math.pow(Math.sin(Math.PI * clamp((t - 0.15) / 0.7)), 1.5) });
+      const head = poly(wobblyOval(R, 54, 47, 48, 45, -0.2, 60, 0.2));   // lopsided, as a hand draws a head fast
+      fur(ctx, R, pal, head, union(eyeA.hole, eyeB.hole, mouth.hole), { n: 1900,
+        dir: (x, y) => Math.atan2(y - 24, x - 70) + 0.3,
+        heat: (x, y) => Math.hypot(x - 46, (y - 60) * 1.2) / 58 - 0.08 });
+      eyeA.draw(ctx, R, pal); eyeB.draw(ctx, R, pal); mouth.draw(ctx, R, pal);
+      ctx.save(); ctx.clip(mouth.band);
+      const line = mouth.line.map(([x, y], i) => [x, y + sungOffset(2.2)(i / (mouth.line.length - 1))]);
+      wax(ctx, R, pal.paper, line, 1.6, 1); wax(ctx, R, pal.paper, line, 1.2, 1);
+      ctx.restore();
+      crease(ctx, R, pal, [[90, 52], [95, 47], [97, 41]]);
+      crease(ctx, R, pal, [[11, 64], [6, 60]]);
+    } },
+
+  { id: 'leer', seed: 51, name: 'Leer', idea: 'One eye staring, one narrowed, a clenched grin across the whole face; where the teeth meet, the line is a sung pitch.',
+    draw(ctx, R, pal) {
+      const eyeA = starEye(R, 37, 33, 19, 14, -0.22), eyeB = narrowEye(R, 77, 22, 11, 6, -0.45);
+      const mouth = grin(R, { x0: 8, x1: 95, H: 7.5, mid: (t) => 81 - 14 * t - 15 * Math.pow(2 * t - 1, 2), bite: sungOffset(2.4) });
+      fur(ctx, R, pal, oval(54, 50, 54, 50, -0.25), union(eyeA.hole, eyeB.hole, mouth.hole), { n: 1900,
+        dir: (x, y) => Math.atan2(y - 30, x - 64) + 0.25,
+        heat: (x, y) => Math.hypot(x - 48, (y - 58) * 1.2) / 58 - 0.08 });
+      eyeA.draw(ctx, R, pal); eyeB.draw(ctx, R, pal); mouth.draw(ctx, R, pal);
+      crease(ctx, R, pal, [[90, 44], [95, 40], [97, 34]]);
+      crease(ctx, R, pal, [[11, 58], [7, 54]]);
+    } },
+
+  { id: 'peek', seed: 73, name: 'Peek', idea: 'The leer rising from the bottom edge, its eyes on the line it is singing, drawn in pencil above it.',
+    draw(ctx, R, pal) {
+      for (const y of [12, 24, 36]) pencil(ctx, R, pal.pencil, [[10, y], [50, y + (R() - 0.5)], [90, y + (R() - 0.5)]], { w: 0.4, al: 0.55 });
+      const line = sungPoints(12, 24, 66, 24);
+      wax(ctx, R, pal.pencil, line, 1.3, 0.9); wax(ctx, R, pal.pencil, line, 1, 0.8);
+      hatch(ctx, R, [pal.heat[6], pal.heat[7]], circle(80, 12, 3.6), [76, 8, 84, 16], { step: 0.7, w: 1.2 });
+      const eyeA = starEye(R, 36, 66, 14, 10.5, -0.3), eyeB = narrowEye(R, 72, 60, 9, 5, -0.35);
+      const mouth = grin(R, { x0: 6, x1: 96, H: 5.5, mid: (t) => 96 - 6 * t - 9 * Math.pow(2 * t - 1, 2), tooth: 4.4 });
+      fur(ctx, R, pal, oval(52, 104, 60, 54, 0.1), union(eyeA.hole, eyeB.hole, mouth.hole), { bbox: [0, 44, 100, 100], n: 1250,
+        dir: (x, y) => Math.atan2(y - 120, x - 52),
+        heat: (x, y) => Math.hypot(x - 52, (y - 104) * 1.2) / 64 - 0.08 });
+      eyeA.draw(ctx, R, pal); eyeB.draw(ctx, R, pal); mouth.draw(ctx, R, pal);
+      crease(ctx, R, pal, [[92, 79], [96, 75]]);
+    } },
+  ];
+
+  (() => {
+    const q = new URLSearchParams(location.search);
+    const ICON = ICONS.find((i) => i.id === q.get('v')) || ICONS[0];
+    const size = Number(q.get('size') || 1024), pal = PALETTES[q.get('p') || 'sleeve'];
+    const s = size / 100;
+    const c = document.createElement('canvas');
+    c.width = c.height = size; c.style.cssText = `width:${size}px;height:${size}px`;
+    document.body.appendChild(c);
+    const ctx = c.getContext('2d');
+
+    // The wax, on its own layer.
+    const layer = document.createElement('canvas'); layer.width = layer.height = size;
+    const w = layer.getContext('2d'); w._s = s; w.setTransform(s, 0, 0, s, 0, 0);
+    w.save(); w.clip(TILE); ICON.draw(w, rng(1000 + ICON.seed * 7919), pal); w.restore();
+    w.setTransform(1, 0, 0, 1, 0, 0);
+
+    // Paper, then the wax on it.
+    ctx.setTransform(s, 0, 0, s, 0, 0);
+    ctx.save(); ctx.clip(TILE); ctx.fillStyle = pal.paper; ctx.fillRect(0, 0, 100, 100); ctx.restore();
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(layer, 0, 0);
+  })();
+</script>
