@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender};
 
+pub use super::SourceKind;
 use super::audio_io::{load_for_project, read_wav, write_wav};
 use super::export::{ExportInput, ExportReport, export};
-use super::{HarmonyOf, Project, Source, TakeEntry, TunedFrom, takes};
+use super::{HarmonyOf, Project, Source, TakeEntry, TakeSource, TunedFrom, takes};
 use crate::audio::mixer::Audio;
 use crate::audio::speed::Ratio;
 use crate::audio::stretch::{self, STRETCHER_VERSION};
@@ -19,36 +20,6 @@ use crate::pitch::contour::Contour;
 use crate::pitch::harmony::{Scale, shift_at, shift_curve};
 use crate::pitch::offline::{ANALYZER_VERSION, analyse};
 use crate::pitch::tune::{ShiftCurve, Tuning};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SourceKind {
-    Backing,
-    Vocals,
-}
-
-impl SourceKind {
-    pub fn file(self) -> &'static str {
-        match self {
-            SourceKind::Backing => "sources/backing.wav",
-            SourceKind::Vocals => "sources/vocals.wav",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            SourceKind::Backing => "backing track",
-            SourceKind::Vocals => "vocal stem",
-        }
-    }
-
-    /// Short name for cache files.
-    pub fn slug(self) -> &'static str {
-        match self {
-            SourceKind::Backing => "backing",
-            SourceKind::Vocals => "vocals",
-        }
-    }
-}
 
 /// Which speed request a stretch job belongs to: the app bumps `current` whenever another speed
 /// is chosen, and jobs of an older generation stop (or are skipped) without a result.
@@ -80,6 +51,14 @@ pub enum Job {
         cache: PathBuf,
         hash: [u8; 32],
     },
+    /// The backing's contour, for its pitch tools: from `cache` when it matches `source` (the
+    /// backing file in the project), else analysed (on the mono downmix) and cached.
+    AnalyseBacking {
+        audio: Arc<Audio>,
+        source: PathBuf,
+        cache: PathBuf,
+        rate: u32,
+    },
     LoadTake {
         id: u32,
         wav: PathBuf,
@@ -95,11 +74,11 @@ pub enum Job {
         input: ExportInput,
         dir: PathBuf,
     },
-    /// Pitch-shifts take `source` into a harmony saved as take `id` in `project_dir`: each of its
-    /// notes moves `steps` scale degrees within `key`.
+    /// Pitch-shifts `source` (a take, or a source downmixed to mono) into a harmony saved as take
+    /// `id` in `project_dir`: each of its notes moves `steps` scale degrees within `key`.
     Harmonise {
         id: u32,
-        source: u32,
+        source: TakeSource,
         audio: Arc<Audio>,
         contour: Contour,
         key: Scale,
@@ -108,11 +87,12 @@ pub enum Job {
         start_frame: i64,
         project_dir: PathBuf,
     },
-    /// Snaps take `source` to `scale` into a new tuned take `id` in `project_dir`, with its own copy
-    /// of the source's audio and contour (`.orig.wav`, `.orig.f0`) and its notes (`.tune.json`).
+    /// Snaps `source` to `scale` into a new tuned take `id` in `project_dir`, with its own mono
+    /// copy of the source's audio and contour (`.orig.wav`, `.orig.f0`) and its notes
+    /// (`.tune.json`).
     Tune {
         id: u32,
-        source: u32,
+        source: TakeSource,
         audio: Arc<Audio>,
         contour: Contour,
         scale: Scale,
@@ -186,6 +166,11 @@ pub enum WorkerEvent {
         hash: [u8; 32],
     },
     ReferenceReady(Contour),
+    /// The backing's contour; `audio` is the backing it was made for.
+    BackingAnalysed {
+        audio: Arc<Audio>,
+        result: Result<Contour, String>,
+    },
     TakeLoaded {
         id: u32,
         audio: Arc<Audio>,
@@ -319,6 +304,16 @@ fn run(job: Job, ev: &dyn Fn(WorkerEvent)) {
             }
             ev(WorkerEvent::ReferenceReady(c));
         }
+        Job::AnalyseBacking {
+            audio,
+            source,
+            cache,
+            rate,
+        } => {
+            let result = analyse_backing(&audio, &source, &cache, rate, ev)
+                .map_err(|e| format!("Could not analyse the backing's pitch: {e:#}"));
+            ev(WorkerEvent::BackingAnalysed { audio, result });
+        }
         Job::LoadTake { id, wav } => match read_wav(&wav) {
             Ok((a, _)) => ev(WorkerEvent::TakeLoaded {
                 id,
@@ -392,7 +387,12 @@ fn run(job: Job, ev: &dyn Fn(WorkerEvent)) {
             start_frame,
             project_dir,
         } => {
-            let label = format!("Making take {id}: {} take {source}", key.steps_name(steps));
+            let audio = mono(audio);
+            let label = format!(
+                "Making take {id}: {} {}",
+                key.steps_name(steps),
+                source.name()
+            );
             let r = harmonise(&audio, &contour, key, steps, rate, |f| {
                 ev(WorkerEvent::Progress {
                     label: label.clone(),
@@ -415,7 +415,8 @@ fn run(job: Job, ev: &dyn Fn(WorkerEvent)) {
                     audio: Arc::new(out),
                 }),
                 Err(e) => ev(WorkerEvent::Error(format!(
-                    "Could not make a harmony from take {source}: {e:#}"
+                    "Could not make a harmony from {}: {e:#}",
+                    source.object()
                 ))),
             }
         }
@@ -429,7 +430,8 @@ fn run(job: Job, ev: &dyn Fn(WorkerEvent)) {
             start_frame,
             project_dir,
         } => {
-            let label = format!("Tuning take {source} → take {id}");
+            let audio = mono(audio);
+            let label = format!("Tuning {} → take {id}", source.name());
             let dir = project_dir.join("takes");
             let path = |ext| takes::take_path(&dir, id, ext);
             let r = (|| {
@@ -466,7 +468,8 @@ fn run(job: Job, ev: &dyn Fn(WorkerEvent)) {
                         let _ = std::fs::remove_file(path(ext));
                     }
                     ev(WorkerEvent::Error(format!(
-                        "Could not tune take {source}: {e:#}"
+                        "Could not tune {}: {e:#}",
+                        source.object()
                     )))
                 }
             }
@@ -510,6 +513,43 @@ fn run(job: Job, ev: &dyn Fn(WorkerEvent)) {
             ev(WorkerEvent::Exported(r.map_err(|e| format!("{e:#}"))));
         }
     }
+}
+
+/// `audio` as one channel: takes are mono, and so is a take made from a stereo source.
+fn mono(audio: Arc<Audio>) -> Arc<Audio> {
+    if audio.channels == 1 {
+        audio
+    } else {
+        Arc::new(Audio::mono(audio.to_mono()))
+    }
+}
+
+/// The backing's contour from the cache when it was made from this file by this analyser, else
+/// analysed and cached.
+fn analyse_backing(
+    audio: &Audio,
+    source: &Path,
+    cache: &Path,
+    rate: u32,
+    ev: &dyn Fn(WorkerEvent),
+) -> Result<Contour> {
+    let hash = hash_file(source)?;
+    if let Ok(c) = Contour::load(cache)
+        && c.analyzer_version == ANALYZER_VERSION
+        && c.source_hash == hash
+    {
+        return Ok(c);
+    }
+    let mut c = analyse(&audio.to_mono(), rate, 0, |f| {
+        ev(WorkerEvent::Progress {
+            label: "Analysing backing track".into(),
+            fraction: f,
+        })
+    });
+    c.source_hash = hash;
+    c.save(cache)
+        .with_context(|| format!("could not cache it in {}", cache.display()))?;
+    Ok(c)
 }
 
 /// `audio` (a take whose pYIN contour is `contour`) shifted so each note moves `steps` scale
@@ -889,7 +929,7 @@ mod tests {
         let p = temp_project("snap");
         let events = run_job(Job::Tune {
             id: 2,
-            source: 1,
+            source: TakeSource::Take(1),
             audio: Arc::new(audio),
             contour,
             scale: Scale::new(0, ScaleKind::Major),
@@ -952,7 +992,7 @@ mod tests {
         let contour = analyse(&audio.to_mono(), rate, 0, |_| {});
         let events = run_job(Job::Tune {
             id: 2,
-            source: 1,
+            source: TakeSource::Take(1),
             audio: Arc::new(audio),
             contour,
             scale: Scale::new(9, ScaleKind::NaturalMinor),
@@ -991,7 +1031,7 @@ mod tests {
         assert_eq!(tuning, &edited, "the edits and scale are back");
         assert_eq!(
             t.entry.tuned.as_ref().map(|f| f.source),
-            Some(1),
+            Some(TakeSource::Take(1)),
             "label keeps the deleted source's number"
         );
         // Its audio is the edited tuning, rendered from its own copy of the original.
@@ -1004,6 +1044,119 @@ mod tests {
         // And written back, so the next open reads it as it is.
         let (on_disk, _) = read_wav(&p.take_wav(2)).unwrap();
         assert!(on_disk.samples == want.samples);
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+
+    /// The first event that is not progress.
+    fn result(events: Vec<WorkerEvent>) -> WorkerEvent {
+        events
+            .into_iter()
+            .find(|e| !matches!(e, WorkerEvent::Progress { .. }))
+            .expect("a result")
+    }
+
+    #[test]
+    fn takes_made_from_a_stereo_source_are_mono_and_start_at_zero() {
+        use crate::pitch::harmony::ScaleKind;
+        let rate = 48_000u32;
+        let p = temp_project("from-source");
+        let (line, _) = sung_line(&[(60.3, 0.4), (64.2, 0.4), (67.1, 0.4)], rate);
+        // A stereo stem with a lead-in: the voice starts 0.3 s into the song.
+        let lead = vec![0.0; rate as usize * 3 / 10];
+        let stereo = Arc::new(Audio {
+            channels: 2,
+            samples: lead
+                .iter()
+                .chain(&line.samples)
+                .flat_map(|&v| [v, v * 0.8])
+                .collect(),
+        });
+        let contour = analyse(&stereo.to_mono(), rate, 0, |_| {});
+        let source = TakeSource::Track(SourceKind::Vocals);
+        let key = Scale::new(0, ScaleKind::Major);
+
+        let ev = result(run_job(Job::Tune {
+            id: 2,
+            source,
+            audio: stereo.clone(),
+            contour: contour.clone(),
+            scale: key,
+            rate,
+            start_frame: 0,
+            project_dir: p.dir.clone(),
+        }));
+        let WorkerEvent::Tuned {
+            entry, audio, orig, ..
+        } = ev
+        else {
+            panic!("no Tuned event");
+        };
+        assert_eq!((audio.channels, orig.channels), (1, 1));
+        assert_eq!(audio.frames(), stereo.frames(), "as long as the source");
+        assert_eq!(entry.start_frame, 0);
+        assert_eq!(
+            entry.tuned_label().as_deref(),
+            Some("tuned guide voice · C major")
+        );
+        let (orig_wav, _) = read_wav(&p.take_file(2, "orig.wav")).unwrap();
+        assert_eq!(orig_wav.channels, 1, "its own mono copy");
+
+        let ev = result(run_job(Job::Harmonise {
+            id: 3,
+            source,
+            audio: stereo.clone(),
+            contour,
+            key,
+            steps: 2,
+            rate,
+            start_frame: 0,
+            project_dir: p.dir.clone(),
+        }));
+        let WorkerEvent::Harmonised { entry, audio, .. } = ev else {
+            panic!("no Harmonised event");
+        };
+        assert_eq!(audio.channels, 1);
+        assert_eq!(audio.frames(), stereo.frames());
+        assert_eq!(entry.start_frame, 0);
+        assert_eq!(
+            entry.harmony_label().as_deref(),
+            Some("3rd above guide voice · C major")
+        );
+        let (wav, _) = read_wav(&p.take_wav(3)).unwrap();
+        assert_eq!((wav.channels, wav.frames()), (1, stereo.frames()));
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+
+    #[test]
+    fn backing_analysis_is_cached_by_the_file() {
+        let rate = 48_000u32;
+        let p = temp_project("backing-f0");
+        let (line, _) = sung_line(&[(57.0, 0.4)], rate);
+        let src = p.path(SourceKind::Backing.file());
+        write_wav(&src, &line, rate).unwrap();
+        let job = || Job::AnalyseBacking {
+            audio: Arc::new(Audio::mono(line.samples.clone())),
+            source: src.clone(),
+            cache: p.backing_cache(),
+            rate,
+        };
+        let first = run_job(job());
+        assert!(
+            first
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::Progress { .. }))
+        );
+        let Some(WorkerEvent::BackingAnalysed { result: Ok(c), .. }) = first.into_iter().last()
+        else {
+            panic!("no contour");
+        };
+        assert!(p.backing_cache().exists());
+        let again = run_job(job());
+        assert_eq!(again.len(), 1, "read from the cache, no analysis");
+        let WorkerEvent::BackingAnalysed { result: Ok(c2), .. } = &again[0] else {
+            panic!("no contour");
+        };
+        assert_eq!(c2.hz, c.hz);
         let _ = std::fs::remove_dir_all(&p.dir);
     }
 

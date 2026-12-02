@@ -18,6 +18,7 @@ use crate::pitch::live::{BRIDGE_GAP_SECS, BRIDGE_SEMITONES, HOP as LIVE_HOP};
 use crate::pitch::live_thread::LivePoint;
 use crate::pitch::note::{cents_between, hz_to_midi, note_label};
 use crate::pitch::tune::{TuneNote, Tuning};
+use crate::project::SourceKind;
 
 /// Playhead position as a fraction of the plot width.
 pub const PLAYHEAD_FRAC: f32 = 0.35;
@@ -560,6 +561,10 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
     }
 
     if let Some(s) = session {
+        let m = &s.project.manifest;
+        // The guide voice row's 👁 (with its pitch tools on; off, the contour shows as always).
+        let guide = m.source_mix(SourceKind::Vocals);
+        let raw_guide = !guide.pitch_tools || guide.show_contour;
         if let Some(r) = &s.reference {
             if guide_is_target && offset != 0.0 {
                 // The melody where it is sung, to harmonise against.
@@ -568,22 +573,54 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
                 });
             }
             // Dimmed under the note bars: the detail (vibrato, scoops) without competing.
-            draw_contour(
-                &painter,
-                r,
-                t0,
-                t1,
-                step_for(r),
-                if guide_is_target { offset } else { 0.0 },
-                &x_of,
-                &y_of,
-                |f| {
-                    if f <= input.playhead {
-                        ContourStyle::Solid(theme::CONTOUR_DIM, 1.0)
-                    } else {
-                        ContourStyle::Dashed(theme::CONTOUR_DIM_GHOST, 1.0)
-                    }
-                },
+            if raw_guide {
+                draw_contour(
+                    &painter,
+                    r,
+                    t0,
+                    t1,
+                    step_for(r),
+                    if guide_is_target { offset } else { 0.0 },
+                    &x_of,
+                    &y_of,
+                    |f| {
+                        if f <= input.playhead {
+                            ContourStyle::Solid(theme::CONTOUR_DIM, 1.0)
+                        } else {
+                            ContourStyle::Dashed(theme::CONTOUR_DIM_GHOST, 1.0)
+                        }
+                    },
+                );
+            }
+        }
+        // A contour drawn like a take's, named where it first shows.
+        let labelled = |c: &Contour, name: &str, color: Color32| {
+            draw_contour(&painter, c, t0, t1, step_for(c), 0.0, &x_of, &y_of, |_| {
+                ContourStyle::Solid(color, 1.5)
+            });
+            if let Some(i) = c
+                .index_range(t0.max(c.start_frame), t1)
+                .find(|&i| c.voiced(i).is_some())
+            {
+                let p = Pos2::new(x_of(c.frame_of(i)), y_of(hz_to_midi(c.hz[i])) - 10.0);
+                painter.text(
+                    p,
+                    Align2::LEFT_BOTTOM,
+                    name,
+                    FontId::proportional(11.0),
+                    color,
+                );
+            }
+        };
+        // The backing's pitch line, with its pitch tools on: neutral, not scored, not a target.
+        if let Some(c) = &s.backing_contour
+            && m.backing_mix.pitch_tools
+            && m.backing_mix.show_contour
+        {
+            labelled(
+                c,
+                SourceKind::Backing.name(),
+                theme::REFERENCE_GHOST.gamma_multiply(dim),
             );
         }
         let tuned_id = tune.map(|t| t.take);
@@ -593,34 +630,7 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
             .filter(|t| t.entry.visible && Some(t.entry.id) != tuned_id)
         {
             let color = theme::take_color(t.entry.id).gamma_multiply(dim);
-            draw_contour(
-                &painter,
-                &t.contour,
-                t0,
-                t1,
-                step_for(&t.contour),
-                0.0,
-                &x_of,
-                &y_of,
-                |_| ContourStyle::Solid(color, 1.5),
-            );
-            if let Some(i) = t
-                .contour
-                .index_range(t0.max(t.contour.start_frame), t1)
-                .find(|&i| t.contour.voiced(i).is_some())
-            {
-                let p = Pos2::new(
-                    x_of(t.contour.frame_of(i)),
-                    y_of(hz_to_midi(t.contour.hz[i])) - 10.0,
-                );
-                painter.text(
-                    p,
-                    Align2::LEFT_BOTTOM,
-                    t.entry.name(),
-                    FontId::proportional(11.0),
-                    color,
-                );
-            }
+            labelled(&t.contour, &t.entry.name(), color);
         }
     }
 

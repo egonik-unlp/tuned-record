@@ -147,7 +147,9 @@ fn main() {
         name: "loopback".into(),
         rate,
         backing: Some(backing.clone()),
+        backing_mix: Default::default(),
         stem_frames: 0,
+        guide_soloed: false,
         takes: vec![(TakeEntry::new(id, start_frame), Arc::new(take))],
     };
     let out = dir.join("export");

@@ -6,17 +6,21 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use super::TakeEntry;
 use super::audio_io::write_wav;
-use crate::audio::mixer::{Audio, Playback, Track, db_to_gain, take_audible};
+use super::{SourceMix, TakeEntry};
+use crate::audio::mixer::{Audio, Playback, Solo, Track, db_to_gain, source_audible, take_audible};
 use crate::audio::speed::Ratio;
 
 pub struct ExportInput {
     pub name: String,
     pub rate: u32,
     pub backing: Option<Arc<Audio>>,
+    /// The backing row's mute, solo and volume.
+    pub backing_mix: SourceMix,
     /// Length of the vocal stem, which counts towards the song length but is not exported.
     pub stem_frames: usize,
+    /// The guide voice row is soloed (with a stem): it silences the takes and an unsoloed backing.
+    pub guide_soloed: bool,
     pub takes: Vec<(TakeEntry, Arc<Audio>)>,
 }
 
@@ -41,21 +45,26 @@ impl ExportInput {
             .max(takes_end.max().unwrap_or(0))
     }
 
-    /// Backing plus the takes audible under mute/solo, at their volumes; no guide.
+    /// The backing and the takes audible under mute/solo, at their volumes; no guide.
     pub fn mixdown_playback(&self) -> Playback {
-        let any_solo = self.takes.iter().any(|(t, _)| t.soloed);
+        let b = &self.backing_mix;
+        let solo = Solo {
+            takes: self.takes.iter().any(|(t, _)| t.soloed),
+            sources: (self.backing.is_some() && b.soloed) || self.guide_soloed,
+        };
         let mut tracks: Vec<Track> = self
             .backing
             .iter()
-            .map(|b| Track {
-                audio: b.clone(),
+            .filter(|_| source_audible(b.muted, b.soloed, solo))
+            .map(|a| Track {
+                audio: a.clone(),
                 start: 0,
-                gain: 1.0,
+                gain: db_to_gain(b.volume_db),
                 speed: Ratio::ONE,
             })
             .collect();
         for (t, a) in &self.takes {
-            if take_audible(t.muted, t.soloed, any_solo) {
+            if take_audible(t.muted, t.soloed, solo) {
                 tracks.push(Track {
                     audio: a.clone(),
                     start: t.start_frame,
@@ -154,7 +163,9 @@ mod tests {
             name: "song".into(),
             rate,
             backing: Some(backing),
+            backing_mix: SourceMix::default(),
             stem_frames: 170,
+            guide_soloed: false,
             takes: vec![take(1, 30, false), take(2, 30, true), take(3, 100, false)],
         };
         let dir = std::env::temp_dir().join(format!("tr-export-{}", std::process::id()));
@@ -180,13 +191,72 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The mixdown's left channel at frame 5 for a backing of 0.5 and one take of 0.25.
+    fn mixdown_at_5(backing_mix: SourceMix, take: TakeEntry, guide_soloed: bool) -> f32 {
+        let input = ExportInput {
+            name: "mix".into(),
+            rate: 1000,
+            backing: Some(Arc::new(Audio::mono(vec![0.5; 10]))),
+            backing_mix,
+            stem_frames: 10,
+            guide_soloed,
+            takes: vec![(take, Arc::new(Audio::mono(vec![0.25; 10])))],
+        };
+        let pb = input.mixdown_playback();
+        let (mut l, mut r) = (vec![0.0; 1], vec![0.0; 1]);
+        pb.mix_into(5, &mut l, &mut r);
+        l[0]
+    }
+
+    #[test]
+    fn mixdown_follows_the_backing_row() {
+        let take = TakeEntry::new(1, 0);
+        let at = |db: f32| SourceMix {
+            volume_db: db,
+            ..SourceMix::default()
+        };
+        // −6 dB: half the backing's amplitude (within 0.2 %), plus the take.
+        let down = mixdown_at_5(at(-6.0), take.clone(), false);
+        assert!(
+            (down - (0.5 * db_to_gain(-6.0) + 0.25)).abs() < 1e-6,
+            "{down}"
+        );
+        assert!((db_to_gain(-6.0) - 0.501).abs() < 0.002);
+        // Muted: the takes only.
+        let muted = SourceMix {
+            muted: true,
+            ..at(-6.0)
+        };
+        assert_eq!(mixdown_at_5(muted, take.clone(), false), 0.25);
+        // A soloed take keeps the backing; muting it leaves the backing alone.
+        let soloed = TakeEntry {
+            soloed: true,
+            ..take.clone()
+        };
+        assert_eq!(mixdown_at_5(at(0.0), soloed.clone(), false), 0.75);
+        let soloed_muted = TakeEntry {
+            muted: true,
+            ..soloed
+        };
+        assert_eq!(mixdown_at_5(at(0.0), soloed_muted, false), 0.5);
+        // Backing soloed: no takes. Guide soloed: neither (the guide is never in the mixdown).
+        let backing_solo = SourceMix {
+            soloed: true,
+            ..at(0.0)
+        };
+        assert_eq!(mixdown_at_5(backing_solo, take.clone(), false), 0.5);
+        assert_eq!(mixdown_at_5(at(0.0), take, true), 0.0);
+    }
+
     #[test]
     fn loud_mix_is_not_clipped() {
         let input = ExportInput {
             name: "loud".into(),
             rate: 1000,
             backing: Some(Arc::new(Audio::mono(vec![0.9; 10]))),
+            backing_mix: SourceMix::default(),
             stem_frames: 0,
+            guide_soloed: false,
             takes: vec![(TakeEntry::new(1, 0), Arc::new(Audio::mono(vec![0.9; 10])))],
         };
         let dir = std::env::temp_dir().join(format!("tr-export-loud-{}", std::process::id()));

@@ -96,10 +96,23 @@ impl Playback {
     }
 }
 
-/// Which takes are heard under the mute/solo rules: if any take is soloed, only soloed takes;
-/// otherwise every unmuted take.
-pub fn take_audible(muted: bool, soloed: bool, any_solo: bool) -> bool {
-    if any_solo { soloed } else { !muted }
+/// Whether anything is soloed, per group: the takes, and the two sources (backing, vocal stem).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Solo {
+    pub takes: bool,
+    pub sources: bool,
+}
+
+/// Whether a take is heard under the mute/solo rules. Mute wins over solo. A soloed source
+/// silences every take; otherwise, while any take is soloed, only soloed takes are heard.
+pub fn take_audible(muted: bool, soloed: bool, solo: Solo) -> bool {
+    !muted && !solo.sources && (!solo.takes || soloed)
+}
+
+/// Whether the backing or the vocal stem is heard: mute wins; soloing a take leaves the sources
+/// alone, and while a source is soloed only soloed sources are heard.
+pub fn source_audible(muted: bool, soloed: bool, solo: Solo) -> bool {
+    !muted && (!solo.sources || soloed)
 }
 
 /// dB → linear gain; anything at or below -60 dB is silence.
@@ -164,11 +177,60 @@ mod tests {
         assert_eq!(pb.end(), 6);
     }
 
+    const NONE: Solo = Solo {
+        takes: false,
+        sources: false,
+    };
+    const TAKES: Solo = Solo {
+        takes: true,
+        sources: false,
+    };
+    const SOURCES: Solo = Solo {
+        takes: false,
+        sources: true,
+    };
+    const BOTH: Solo = Solo {
+        takes: true,
+        sources: true,
+    };
+
     #[test]
-    fn solo_rules() {
-        assert!(take_audible(false, false, false));
-        assert!(!take_audible(true, false, false));
-        assert!(!take_audible(false, false, true));
-        assert!(take_audible(true, true, true));
+    fn nothing_soloed_plays_everything_unmuted() {
+        assert!(take_audible(false, false, NONE));
+        assert!(!take_audible(true, false, NONE));
+        assert!(source_audible(false, false, NONE));
+        assert!(!source_audible(true, false, NONE));
+    }
+
+    #[test]
+    fn mute_wins_over_solo() {
+        // A soloed and muted take is silent, whatever else is soloed.
+        for solo in [TAKES, BOTH] {
+            assert!(!take_audible(true, true, solo));
+        }
+        for solo in [SOURCES, BOTH] {
+            assert!(!source_audible(true, true, solo));
+        }
+    }
+
+    #[test]
+    fn take_solo_restricts_takes_and_keeps_the_sources() {
+        assert!(take_audible(false, true, TAKES));
+        assert!(!take_audible(false, false, TAKES));
+        // The backing (and an unmuted guide) still play with a take soloed...
+        assert!(source_audible(false, false, TAKES));
+        // ...and only their own mute silences them.
+        assert!(!source_audible(true, false, TAKES));
+    }
+
+    #[test]
+    fn source_solo_silences_every_take_and_the_other_source() {
+        // Backing soloed: no take, soloed or not; the guide (not soloed) is silent too.
+        assert!(!take_audible(false, false, SOURCES));
+        assert!(source_audible(false, true, SOURCES));
+        assert!(!source_audible(false, false, SOURCES));
+        // Guide soloed while takes are soloed: the takes are silent all the same.
+        assert!(!take_audible(false, true, BOTH));
+        assert!(source_audible(false, true, BOTH));
     }
 }
