@@ -196,6 +196,28 @@ To check alignment on Windows, copy `target/windows/loopback_check.exe` (built b
 the Windows PC and run `loopback_check.exe --physical` in a terminal with the cable in place; it
 uses the driver and input chosen in the app and also prints the driver's callback order.
 
+## Releases
+
+Every build records the commit it was made from: `tuned-record --version` prints it as
+`tuned-record-build:<hash>`, with `-dirty` when the sources had uncommitted changes.
+`scripts/release.sh` publishes a GitHub release only when every file it uploads (the Linux
+binary, `loopback_check.exe`, and the `tuned-record.exe` inside the setup program) was built
+from exactly the commit at the tip of the branch on GitHub, and the local branch is pushed. The
+Linux version goes out as `tuned-record-<version>-linux-x86_64.tar.gz` (the executable and this
+README); on the other machine it needs PipeWire with `pipewire-jack`, as here.
+
+```sh
+scripts/release.sh --dry-run    # check the build and show what would be published
+scripts/release.sh --build      # build (Linux + Windows) from a clean, pushed checkout, then publish
+scripts/release.sh              # publish what is built, as v<version> from Cargo.toml (asks first)
+```
+
+It uploads the Linux archive, the Windows setup program, `loopback_check.exe` and `SHA256SUMS`,
+and writes the commit and checksums into the notes.
+Re-running it for the same tag replaces the files. A tag that already points at another commit
+is refused: bump the version, pass `--tag NAME`, or `--retag` to move the tag. `--help` lists the
+options. It needs `gh` (logged in) and `7z` (`sudo apt install p7zip-full`).
+
 ## Latency calibration
 
 **Calibrate…** plays clicks and measures them coming back. Connect the output to the input first
