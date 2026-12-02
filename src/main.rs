@@ -4,6 +4,14 @@
 use tuned_record::ui::app::App;
 
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--version") {
+        println!(
+            "tuned-record {}\n{}",
+            env!("CARGO_PKG_VERSION"),
+            tuned_record::BUILD_ID
+        );
+        return Ok(());
+    }
     // Before any thread exists: PipeWire's JACK layer reads this when the client opens.
     #[cfg(target_os = "linux")]
     tuned_record::audio::engine::request_low_latency();
