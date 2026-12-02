@@ -10,14 +10,15 @@ use crossbeam_channel::{Receiver, Sender};
 
 use super::audio_io::{load_for_project, read_wav, write_wav};
 use super::export::{ExportInput, ExportReport, export};
-use super::{HarmonyOf, Project, Source, TakeEntry, takes};
+use super::{HarmonyOf, Project, Source, TakeEntry, TunedFrom, takes};
 use crate::audio::mixer::Audio;
 use crate::audio::speed::Ratio;
 use crate::audio::stretch::{self, STRETCHER_VERSION};
 use crate::feedback::PhraseScore;
 use crate::pitch::contour::Contour;
-use crate::pitch::harmony::{MusicalKey, shift_at, shift_curve, steps_name};
+use crate::pitch::harmony::{Scale, shift_at, shift_curve};
 use crate::pitch::offline::{ANALYZER_VERSION, analyse};
+use crate::pitch::tune::{ShiftCurve, Tuning};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
@@ -101,11 +102,42 @@ pub enum Job {
         source: u32,
         audio: Arc<Audio>,
         contour: Contour,
-        key: MusicalKey,
+        key: Scale,
         steps: i32,
         rate: u32,
         start_frame: i64,
         project_dir: PathBuf,
+    },
+    /// Snaps take `source` to `scale` into a new tuned take `id` in `project_dir`, with its own copy
+    /// of the source's audio and contour (`.orig.wav`, `.orig.f0`) and its notes (`.tune.json`).
+    Tune {
+        id: u32,
+        source: u32,
+        audio: Arc<Audio>,
+        contour: Contour,
+        scale: Scale,
+        rate: u32,
+        start_frame: i64,
+        project_dir: PathBuf,
+    },
+    /// Re-renders song frames `[region.0, region.1)` of tuned take `id` from its original with
+    /// `curve`, spliced into its current `render`, and writes the result to `wav` unless a newer
+    /// edit has made `ticket` stale meanwhile. Runs on the tune renderer thread.
+    Retune {
+        id: u32,
+        ticket: StretchTicket,
+        region: (i64, i64),
+        curve: ShiftCurve,
+        orig: Arc<Audio>,
+        render: Arc<Audio>,
+        start_frame: i64,
+        rate: u32,
+        wav: PathBuf,
+    },
+    /// Reads a tuned take's original audio (`.orig.wav`) for editing it.
+    LoadOriginal {
+        id: u32,
+        path: PathBuf,
     },
     /// Renders a source for a practice speed, or loads it from the cache when the key matches.
     /// `part` (index, count) places this source within the speed's progress.
@@ -127,6 +159,8 @@ pub struct LoadedTake {
     pub audio: Arc<Audio>,
     pub contour: Option<Contour>,
     pub scores: Vec<PhraseScore>,
+    /// A tuned take's notes and the contour of its original.
+    pub tune: Option<(Tuning, Contour)>,
 }
 
 pub struct LoadedProject {
@@ -167,6 +201,27 @@ pub enum WorkerEvent {
         entry: TakeEntry,
         audio: Arc<Audio>,
     },
+    /// A tuned take is on disk (`entry` not yet in the manifest).
+    Tuned {
+        project_dir: PathBuf,
+        entry: TakeEntry,
+        audio: Arc<Audio>,
+        orig: Arc<Audio>,
+        orig_contour: Contour,
+        tuning: Tuning,
+    },
+    /// A region re-render of tuned take `id` for edit `generation` finished (or failed, or was
+    /// cancelled by a newer edit).
+    Retuned {
+        id: u32,
+        ticket: StretchTicket,
+        result: Result<Arc<Audio>, String>,
+    },
+    OriginalLoaded {
+        id: u32,
+        path: PathBuf,
+        result: Result<Arc<Audio>, String>,
+    },
     StretchProgress {
         speed: Ratio,
         generation: u64,
@@ -183,8 +238,29 @@ pub enum WorkerEvent {
 }
 
 pub fn spawn(jobs: Receiver<Job>, events: Sender<WorkerEvent>, notify: impl Fn() + Send + 'static) {
+    spawn_named("worker", true, jobs, events, notify);
+}
+
+/// A second worker for tune edits ([`Job::Retune`], [`Job::LoadOriginal`]), so they are heard
+/// within about a second even while the main worker analyses or renders a practice speed. It
+/// reports no progress and no `Idle`.
+pub fn spawn_tune_renderer(
+    jobs: Receiver<Job>,
+    events: Sender<WorkerEvent>,
+    notify: impl Fn() + Send + 'static,
+) {
+    spawn_named("tune-render", false, jobs, events, notify);
+}
+
+fn spawn_named(
+    name: &str,
+    report_idle: bool,
+    jobs: Receiver<Job>,
+    events: Sender<WorkerEvent>,
+    notify: impl Fn() + Send + 'static,
+) {
     std::thread::Builder::new()
-        .name("worker".into())
+        .name(name.into())
         .spawn(move || {
             let ev = |e: WorkerEvent| {
                 let _ = events.send(e);
@@ -192,7 +268,7 @@ pub fn spawn(jobs: Receiver<Job>, events: Sender<WorkerEvent>, notify: impl Fn()
             };
             for job in jobs.iter() {
                 run(job, &ev);
-                if jobs.is_empty() {
+                if report_idle && jobs.is_empty() {
                     ev(WorkerEvent::Idle);
                 }
             }
@@ -316,7 +392,7 @@ fn run(job: Job, ev: &dyn Fn(WorkerEvent)) {
             start_frame,
             project_dir,
         } => {
-            let label = format!("Making take {id}: {} take {source}", steps_name(steps));
+            let label = format!("Making take {id}: {} take {source}", key.steps_name(steps));
             let r = harmonise(&audio, &contour, key, steps, rate, |f| {
                 ev(WorkerEvent::Progress {
                     label: label.clone(),
@@ -343,6 +419,87 @@ fn run(job: Job, ev: &dyn Fn(WorkerEvent)) {
                 ))),
             }
         }
+        Job::Tune {
+            id,
+            source,
+            audio,
+            contour,
+            scale,
+            rate,
+            start_frame,
+            project_dir,
+        } => {
+            let label = format!("Tuning take {source} → take {id}");
+            let dir = project_dir.join("takes");
+            let path = |ext| takes::take_path(&dir, id, ext);
+            let r = (|| {
+                let notes = crate::feedback::notes(&contour, rate);
+                anyhow::ensure!(!notes.is_empty(), "it has no sung notes to tune");
+                let tuning = Tuning::snap(&notes, scale);
+                write_wav(&path("orig.wav"), &audio, rate)?;
+                contour.save(&path("orig.f0"))?;
+                takes::save_tuning(&path("tune.json"), &tuning)?;
+                takes::write_start_sidecar(&path("start"), start_frame)?;
+                let out = render_tuning(&audio, &contour, &tuning, start_frame, rate, |f| {
+                    ev(WorkerEvent::Progress {
+                        label: label.clone(),
+                        fraction: f,
+                    })
+                })?;
+                write_wav(&path("wav"), &out, rate)?;
+                Ok((tuning, out))
+            })();
+            match r {
+                Ok((tuning, out)) => ev(WorkerEvent::Tuned {
+                    project_dir,
+                    entry: TakeEntry {
+                        tuned: Some(TunedFrom { source, scale }),
+                        ..TakeEntry::new(id, start_frame)
+                    },
+                    audio: Arc::new(out),
+                    orig: audio,
+                    orig_contour: contour,
+                    tuning,
+                }),
+                Err(e) => {
+                    for ext in super::TAKE_FILES {
+                        let _ = std::fs::remove_file(path(ext));
+                    }
+                    ev(WorkerEvent::Error(format!(
+                        "Could not tune take {source}: {e:#}"
+                    )))
+                }
+            }
+        }
+        Job::Retune {
+            id,
+            ticket,
+            region,
+            curve,
+            orig,
+            render,
+            start_frame,
+            rate,
+            wav,
+        } => {
+            let result = retune(&orig, &render, &curve, region, start_frame, rate, &ticket)
+                .and_then(|out| {
+                    // A newer edit is on its way: its render writes the file.
+                    if ticket.is_current() {
+                        write_wav_atomic(&wav, &out, rate)?;
+                    }
+                    Ok(Arc::new(out))
+                })
+                .map_err(|e| format!("{e:#}"));
+            ev(WorkerEvent::Retuned { id, ticket, result });
+        }
+        Job::LoadOriginal { id, path } => ev(WorkerEvent::OriginalLoaded {
+            id,
+            result: read_wav(&path)
+                .map(|(a, _)| Arc::new(a))
+                .map_err(|e| format!("{e:#}")),
+            path,
+        }),
         Job::Export { input, dir } => {
             let r = export(&input, &dir, |f| {
                 ev(WorkerEvent::Progress {
@@ -360,7 +517,7 @@ fn run(job: Job, ev: &dyn Fn(WorkerEvent)) {
 fn harmonise(
     audio: &Audio,
     contour: &Contour,
-    key: MusicalKey,
+    key: Scale,
     steps: i32,
     rate: u32,
     progress: impl Fn(f32),
@@ -379,6 +536,84 @@ fn harmonise(
         },
     )
     .context("cancelled")
+}
+
+/// A tuned take rendered in full from its original (`orig`, whose contour is `contour`).
+fn render_tuning(
+    orig: &Audio,
+    contour: &Contour,
+    tuning: &Tuning,
+    start_frame: i64,
+    rate: u32,
+    progress: impl Fn(f32),
+) -> Result<Audio> {
+    let curve = ShiftCurve::new(contour, tuning.curve(contour, rate));
+    stretch::transpose(
+        orig,
+        rate,
+        |k| curve.at(start_frame + k as i64),
+        |f| {
+            progress(f);
+            true
+        },
+    )
+    .context("cancelled")
+}
+
+/// `render` with song frames `[a, b)` re-rendered from `orig` with `curve` (see
+/// [`stretch::transpose_region`]). Errs when `ticket` goes stale meanwhile.
+fn retune(
+    orig: &Audio,
+    render: &Audio,
+    curve: &ShiftCurve,
+    (a, b): (i64, i64),
+    start_frame: i64,
+    rate: u32,
+    ticket: &StretchTicket,
+) -> Result<Audio> {
+    let rel = |f: i64| (f - start_frame).max(0) as usize;
+    stretch::transpose_region(
+        orig,
+        render,
+        rate,
+        (rel(a), rel(b)),
+        |k| curve.at(start_frame + k as i64),
+        |_| ticket.is_current(),
+    )
+    .context("superseded by a newer edit")
+}
+
+/// Writes a WAV through a temporary file, so a crash never leaves a half-written take.
+fn write_wav_atomic(path: &Path, audio: &Audio, rate: u32) -> Result<()> {
+    let tmp = path.with_extension("wav.tmp");
+    write_wav(&tmp, audio, rate)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// A tuned take's notes and original contour from its sidecars, and its render: re-rendered in
+/// full from `.orig.wav` when it is missing, unreadable or older than `.tune.json` (an edit whose
+/// region render never reached the disk).
+fn open_tuned(project: &Project, entry: &TakeEntry) -> Result<(Tuning, Contour, Arc<Audio>)> {
+    let id = entry.id;
+    let tune_path = project.take_file(id, "tune.json");
+    let tuning = takes::load_tuning(&tune_path).context("its notes (tune.json)")?;
+    let contour =
+        Contour::load(&project.take_file(id, "orig.f0")).context("its original contour")?;
+    let wav = project.take_wav(id);
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let stale = match (modified(&wav), modified(&tune_path)) {
+        (Some(w), Some(t)) => w < t,
+        _ => true,
+    };
+    if !stale && let Ok((a, _)) = read_wav(&wav) {
+        return Ok((tuning, contour, Arc::new(a)));
+    }
+    let rate = project.manifest.sample_rate;
+    let (orig, _) = read_wav(&project.take_file(id, "orig.wav")).context("its original audio")?;
+    let out = render_tuning(&orig, &contour, &tuning, entry.start_frame, rate, |_| {})?;
+    write_wav_atomic(&wav, &out, rate)?;
+    Ok((tuning, contour, Arc::new(out)))
 }
 
 /// Cache key of a stretched source: source content, stretcher and speed.
@@ -502,7 +737,36 @@ fn open(dir: &Path, ev: &dyn Fn(WorkerEvent)) -> Result<LoadedProject> {
     let mut loaded_takes = Vec::new();
     let n = project.manifest.takes.len().max(1);
     for (k, entry) in project.manifest.takes.iter().enumerate() {
+        let tune = match entry.tuned.is_some().then(|| open_tuned(&project, entry)) {
+            Some(Ok((tuning, contour, audio))) => Some((tuning, contour, audio)),
+            Some(Err(e)) => {
+                ev(WorkerEvent::Error(format!(
+                    "Tuned take {} can be played but not edited: {e:#}",
+                    entry.id
+                )));
+                None
+            }
+            None => None,
+        };
         let wav = project.take_wav(entry.id);
+        if let Some((tuning, contour, audio)) = tune {
+            let predicted = crate::pitch::tune::predicted_contour(
+                &contour,
+                &tuning.curve(&contour, project.manifest.sample_rate),
+            );
+            loaded_takes.push(LoadedTake {
+                entry: entry.clone(),
+                audio,
+                contour: Some(predicted),
+                scores: takes::load_scores(&project.take_file(entry.id, "scores.json")),
+                tune: Some((tuning, contour)),
+            });
+            ev(WorkerEvent::Progress {
+                label: label.clone(),
+                fraction: (k + 1) as f32 / n as f32,
+            });
+            continue;
+        }
         let audio = match read_wav(&wav) {
             Ok((a, _)) => Arc::new(a),
             Err(e) => {
@@ -522,6 +786,7 @@ fn open(dir: &Path, ev: &dyn Fn(WorkerEvent)) -> Result<LoadedProject> {
             audio,
             contour,
             scores,
+            tune: None,
         });
         ev(WorkerEvent::Progress {
             label: label.clone(),
@@ -562,10 +827,7 @@ mod tests {
         let audio = Audio::mono(samples);
         let start = 4800;
         let contour = analyse(&audio.to_mono(), rate, start, |_| {});
-        let key = MusicalKey {
-            tonic: 0,
-            minor: false,
-        };
+        let key = Scale::new(0, crate::pitch::harmony::ScaleKind::Major);
         let out = harmonise(&audio, &contour, key, 2, rate, |_| {}).unwrap();
         assert_eq!(out.frames(), audio.frames());
 
@@ -580,6 +842,207 @@ mod tests {
                 / 5.0;
             assert!((got - want).abs() < 0.3, "note {k}: {got} vs {want}");
         }
+    }
+
+    /// A sung line at `start`: each `(midi, secs)` note with a ±0.15 st vibrato and a 0.1 s pause
+    /// after it. Returns the audio and each note's sample span.
+    fn sung_line(notes: &[(f32, f32)], rate: u32) -> (Audio, Vec<(usize, usize)>) {
+        use crate::pitch::note::midi_to_hz;
+        let (mut samples, mut spans, mut phase) = (Vec::new(), Vec::new(), 0.0f32);
+        for &(m, secs) in notes {
+            let start = samples.len();
+            for i in 0..(secs * rate as f32) as usize {
+                let t = i as f32 / rate as f32;
+                let hz = midi_to_hz(m + 0.15 * (std::f32::consts::TAU * 5.5 * t).sin());
+                phase += std::f32::consts::TAU * hz / rate as f32;
+                samples.push(0.4 * (phase.sin() + 0.5 * (2.0 * phase).sin()));
+            }
+            spans.push((start, samples.len()));
+            samples.extend(std::iter::repeat_n(0.0, rate as usize / 10));
+        }
+        (Audio::mono(samples), spans)
+    }
+
+    /// Runs a job and returns its events.
+    fn run_job(job: Job) -> Vec<WorkerEvent> {
+        let out = std::cell::RefCell::new(Vec::new());
+        run(job, &|e| out.borrow_mut().push(e));
+        out.into_inner()
+    }
+
+    fn temp_project(name: &str) -> Project {
+        let dir =
+            std::env::temp_dir().join(format!("tuned-record-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Project::create(&dir, 48_000).unwrap()
+    }
+
+    #[test]
+    fn snapping_lands_each_note_on_the_scale() {
+        use crate::pitch::harmony::ScaleKind;
+        let rate = 48_000u32;
+        // C4 +30 ¢, E4 −25 ¢, G4 +40 ¢, A4 −20 ¢ in C major.
+        let (audio, spans) =
+            sung_line(&[(60.3, 0.4), (63.75, 0.4), (67.4, 0.4), (68.8, 0.4)], rate);
+        let start = 9_600i64;
+        let contour = analyse(&audio.to_mono(), rate, start, |_| {});
+        let p = temp_project("snap");
+        let events = run_job(Job::Tune {
+            id: 2,
+            source: 1,
+            audio: Arc::new(audio),
+            contour,
+            scale: Scale::new(0, ScaleKind::Major),
+            rate,
+            start_frame: start,
+            project_dir: p.dir.clone(),
+        });
+        let Some(WorkerEvent::Tuned {
+            entry,
+            audio: out,
+            orig,
+            tuning,
+            ..
+        }) = events
+            .into_iter()
+            .find(|e| !matches!(e, WorkerEvent::Progress { .. }))
+        else {
+            panic!("no Tuned event");
+        };
+        assert_eq!(
+            entry.tuned_label().as_deref(),
+            Some("tuned take 1 · C major")
+        );
+        assert_eq!(tuning.notes.len(), 4);
+        assert_eq!(out.frames(), orig.frames(), "same length as the source");
+        for ext in ["wav", "orig.wav", "orig.f0", "tune.json", "start"] {
+            assert!(p.take_file(2, ext).exists(), "{ext}");
+        }
+
+        // Measured again as the snap measured them (each note's core median), every note sits
+        // within ±10 ¢ of its scale note.
+        let again = analyse(&out.to_mono(), rate, start, |_| {});
+        let want = [60.0f32, 64.0, 67.0, 69.0];
+        for (k, ((&(a, b), n), want)) in spans.iter().zip(&tuning.notes).zip(want).enumerate() {
+            assert_eq!(n.target, want, "note {k} target");
+            let got = crate::feedback::note_pitch(&again, n.start, n.end).unwrap();
+            assert!((got - want).abs() < 0.1, "note {k}: {got} vs {want}");
+            // Onset: first loud sample, in the source and in the tuned take.
+            let onset = |v: &[f32]| (a..b).find(|&i| v[i].abs() > 0.1).unwrap() as i64;
+            let d = onset(&out.samples) - onset(&orig.samples);
+            assert!(
+                d.abs() <= rate as i64 / 100,
+                "note {k} onset moved {d} frames"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+
+    #[test]
+    fn tuned_take_outlives_its_source_and_reopens_with_edits() {
+        use crate::pitch::harmony::ScaleKind;
+        let rate = 48_000u32;
+        let mut p = temp_project("tuned-reopen");
+        let (audio, _) = sung_line(&[(57.3, 0.4), (59.8, 0.4), (62.2, 0.4)], rate);
+        // Take 1, as recorded.
+        write_wav(&p.take_wav(1), &audio, rate).unwrap();
+        p.manifest.takes.push(TakeEntry::new(1, 0));
+        p.manifest.next_take_id = 3;
+        p.save().unwrap();
+        let contour = analyse(&audio.to_mono(), rate, 0, |_| {});
+        let events = run_job(Job::Tune {
+            id: 2,
+            source: 1,
+            audio: Arc::new(audio),
+            contour,
+            scale: Scale::new(9, ScaleKind::NaturalMinor),
+            rate,
+            start_frame: 0,
+            project_dir: p.dir.clone(),
+        });
+        let Some(WorkerEvent::Tuned { entry, tuning, .. }) = events
+            .into_iter()
+            .find(|e| !matches!(e, WorkerEvent::Progress { .. }))
+        else {
+            panic!("no Tuned event");
+        };
+        p.manifest.takes.push(entry);
+        p.save().unwrap();
+
+        // The source goes; the tuned take is edited (as the app does: tune.json at once, the
+        // render later) and the app closes before that render reaches the disk.
+        p.delete_take(1).unwrap();
+        let mut edited = tuning.clone();
+        edited.set_target(1, 61.0);
+        edited.rekey(Scale::new(0, ScaleKind::Major));
+        takes::save_tuning(&p.take_file(2, "tune.json"), &edited).unwrap();
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(p.take_wav(2))
+            .unwrap()
+            .set_modified(an_hour_ago)
+            .unwrap();
+
+        let lp = open(&p.dir, &|_| {}).unwrap();
+        assert_eq!(lp.takes.len(), 1);
+        let t = &lp.takes[0];
+        let (tuning, orig_contour) = t.tune.as_ref().expect("still editable");
+        assert_eq!(tuning, &edited, "the edits and scale are back");
+        assert_eq!(
+            t.entry.tuned.as_ref().map(|f| f.source),
+            Some(1),
+            "label keeps the deleted source's number"
+        );
+        // Its audio is the edited tuning, rendered from its own copy of the original.
+        let (orig, _) = read_wav(&p.take_file(2, "orig.wav")).unwrap();
+        let want = render_tuning(&orig, orig_contour, &edited, 0, rate, |_| {}).unwrap();
+        assert!(
+            t.audio.samples == want.samples,
+            "re-rendered from the edits"
+        );
+        // And written back, so the next open reads it as it is.
+        let (on_disk, _) = read_wav(&p.take_wav(2)).unwrap();
+        assert!(on_disk.samples == want.samples);
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+
+    #[test]
+    fn a_stale_retune_neither_writes_nor_returns_audio() {
+        let rate = 48_000u32;
+        let p = temp_project("stale");
+        let (audio, _) = sung_line(&[(60.0, 0.4)], rate);
+        let audio = Arc::new(audio);
+        let mut c = Contour::new(0, 256);
+        c.push(Some(261.6), 0.9);
+        let current = Arc::new(AtomicU64::new(2));
+        let job = |generation| Job::Retune {
+            id: 2,
+            ticket: StretchTicket {
+                generation,
+                current: current.clone(),
+            },
+            region: (0, audio.frames() as i64),
+            curve: ShiftCurve::new(&c, vec![0.5]),
+            orig: audio.clone(),
+            render: audio.clone(),
+            start_frame: 0,
+            rate,
+            wav: p.take_wav(2),
+        };
+        let ev = run_job(job(1));
+        assert!(matches!(
+            &ev[..],
+            [WorkerEvent::Retuned { result: Err(_), .. }]
+        ));
+        assert!(!p.take_wav(2).exists(), "a stale render is not written");
+        let ev = run_job(job(2));
+        assert!(matches!(
+            &ev[..],
+            [WorkerEvent::Retuned { result: Ok(_), .. }]
+        ));
+        assert!(p.take_wav(2).exists());
+        let _ = std::fs::remove_dir_all(&p.dir);
     }
 
     #[test]

@@ -8,6 +8,9 @@
 //! <dir>/cache/reference.f0  reference contour (keyed by stem hash + analyzer version)
 //! <dir>/cache/stretch-<source>-<pct>.wav (+ .key)  a source rendered for a practice speed
 //! <dir>/takes/take-NNN.wav  mono f32 + .f0 contour + .scores.json + .start sidecar
+//!                           a tuned take adds .orig.wav + .orig.f0 (its own copy of the take it
+//!                           was tuned from) and .tune.json (scale and notes); its .wav is the
+//!                           current render
 //! ```
 
 pub mod audio_io;
@@ -21,9 +24,19 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::speed::Ratio;
-use crate::pitch::harmony::MusicalKey;
+use crate::pitch::harmony::Scale;
 
 pub const MANIFEST: &str = "project.toml";
+/// Extensions of the files a take may have (`take-NNN.<ext>`).
+pub const TAKE_FILES: [&str; 7] = [
+    "wav",
+    "f0",
+    "scores.json",
+    "start",
+    "orig.wav",
+    "orig.f0",
+    "tune.json",
+];
 pub const FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -68,6 +81,18 @@ pub struct TakeEntry {
     /// Set on a take made by pitch-shifting another into a harmony instead of being sung.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harmony: Option<HarmonyOf>,
+    /// Set on a take made by snapping another to a scale; its notes are edited in tune mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuned: Option<TunedFrom>,
+}
+
+/// Where a tuned take came from. Its notes live in `take-NNN.tune.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TunedFrom {
+    /// The take that was snapped (it may have been deleted since).
+    pub source: u32,
+    /// The tuning's scale, for the take label (the tuning itself holds the same one).
+    pub scale: Scale,
 }
 
 /// Where a generated harmony take came from.
@@ -77,7 +102,7 @@ pub struct HarmonyOf {
     pub source: u32,
     /// Scale degrees it was moved by (2 = a 3rd above, −4 = a 5th below).
     pub steps: i32,
-    pub key: MusicalKey,
+    pub key: Scale,
 }
 
 impl TakeEntry {
@@ -90,6 +115,7 @@ impl TakeEntry {
             volume_db: 0.0,
             visible: true,
             harmony: None,
+            tuned: None,
         }
     }
 
@@ -97,12 +123,19 @@ impl TakeEntry {
         format!("take {}", self.id)
     }
 
+    /// E.g. "tuned take 3 · A harmonic minor", for a tuned take.
+    pub fn tuned_label(&self) -> Option<String> {
+        self.tuned
+            .as_ref()
+            .map(|t| format!("tuned take {} · {}", t.source, t.scale.name()))
+    }
+
     /// E.g. "3rd above take 2 · G major", for a generated harmony.
     pub fn harmony_label(&self) -> Option<String> {
         self.harmony.as_ref().map(|h| {
             format!(
                 "{} take {} · {}",
-                crate::pitch::harmony::steps_name(h.steps),
+                h.key.steps_name(h.steps),
                 h.source,
                 h.key.name()
             )
@@ -277,7 +310,7 @@ impl Project {
     pub fn delete_take(&mut self, id: u32) -> Result<()> {
         self.manifest.takes.retain(|t| t.id != id);
         self.save()?;
-        for ext in ["wav", "f0", "scores.json", "start"] {
+        for ext in TAKE_FILES {
             let p = self.take_file(id, ext);
             if p.exists() {
                 std::fs::remove_file(p)?;
@@ -331,10 +364,7 @@ mod tests {
             harmony: Some(HarmonyOf {
                 source: 1,
                 steps: 2,
-                key: MusicalKey {
-                    tonic: 7,
-                    minor: false,
-                },
+                key: Scale::new(7, crate::pitch::harmony::ScaleKind::Major),
             }),
             ..TakeEntry::new(2, 4800)
         });
@@ -344,6 +374,33 @@ mod tests {
         assert!(
             Project::create(&d, 48_000).is_err(),
             "non-empty folder must be refused"
+        );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn opens_harmony_takes_saved_before_scale_kinds() {
+        // As written by the first harmony version: the key as `{ tonic, minor }`.
+        let d = temp_dir("legacy-key");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join(MANIFEST),
+            "format_version = 1\nsample_rate = 48000\nnext_take_id = 3\n\n\
+             [[takes]]\nid = 2\nstart_frame = 4800\nmuted = false\nsoloed = false\n\
+             volume_db = 0.0\nvisible = true\n\n\
+             [takes.harmony]\nsource = 1\nsteps = 2\n\n\
+             [takes.harmony.key]\ntonic = 9\nminor = true\n",
+        )
+        .unwrap();
+        let p = Project::open(&d).unwrap();
+        let h = p.take(2).unwrap().harmony.as_ref().unwrap();
+        assert_eq!(
+            h.key,
+            Scale::new(9, crate::pitch::harmony::ScaleKind::NaturalMinor)
+        );
+        assert_eq!(
+            p.take(2).unwrap().harmony_label().as_deref(),
+            Some("3rd above take 1 · A natural minor")
         );
         std::fs::remove_dir_all(d).unwrap();
     }

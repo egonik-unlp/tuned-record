@@ -4,13 +4,13 @@
 use egui::{Align, Color32, Layout, RichText, Stroke, Ui, Vec2, WidgetInfo, WidgetType};
 
 use super::app::{App, Calibration, NEEDS_FULL_SPEED, ONE_DRIVER, PendingDevice};
-use super::plot::{self, PlotInput};
+use super::plot::{self, PlotInput, TuneAction, TuneView};
 use super::theme;
 use super::timeline::{self, OverviewInput};
 use crate::audio::engine::{Routing, device_of, short_port};
 use crate::audio::speed::SPEEDS;
 use crate::feedback::Band;
-use crate::pitch::harmony::{self, MusicalKey};
+use crate::pitch::harmony::{Scale, ScaleKind};
 use crate::pitch::level::InputLevel;
 use crate::pitch::note::NoteReading;
 use crate::project::worker::SourceKind;
@@ -141,6 +141,55 @@ fn device_summary(routing: &Routing) -> (String, String, bool) {
 /// Lowest level shown by the input meter.
 const METER_FLOOR_DB: f32 = -60.0;
 
+/// Tonic and scale-type pickers on one row. The tonic is disabled for the chromatic scale (it
+/// has none). `detected`, when given, is marked, or offered back once another scale is chosen.
+fn scale_picker(ui: &mut Ui, id: &str, scale: &mut Scale, detected: Option<Scale>) {
+    ui.horizontal(|ui| {
+        ui.label("Scale");
+        let mut tonic = scale.tonic;
+        let mut kind = scale.kind;
+        ui.add_enabled_ui(kind != ScaleKind::Chromatic, |ui| {
+            egui::ComboBox::from_id_salt((id, "tonic"))
+                .width(52.0)
+                .selected_text(Scale::tonic_name(tonic))
+                .show_ui(ui, |ui| {
+                    for t in 0..12u8 {
+                        ui.selectable_value(&mut tonic, t, Scale::tonic_name(t));
+                    }
+                })
+                .response
+                .on_hover_text("Tonic (key note) of the scale");
+        });
+        egui::ComboBox::from_id_salt((id, "kind"))
+            .selected_text(kind.label())
+            .show_ui(ui, |ui| {
+                for k in ScaleKind::ALL {
+                    ui.selectable_value(&mut kind, k, k.label());
+                }
+            })
+            .response
+            .on_hover_text(
+                "Chromatic: every semitone. Harmonic minor: natural minor with a raised 7th.",
+            );
+        *scale = Scale::new(tonic, kind);
+        match detected {
+            Some(d) if d == *scale => {
+                ui.label(RichText::new("(detected)").color(theme::TEXT_DIM));
+            }
+            Some(d) => {
+                if ui
+                    .small_button(format!("detected: {}", d.name()))
+                    .on_hover_text("Go back to the key detected from what was sung")
+                    .clicked()
+                {
+                    *scale = d;
+                }
+            }
+            None => {}
+        }
+    });
+}
+
 /// Horizontal input meter: smoothed RMS as a bar, the decaying peak as a tick.
 fn input_meter(ui: &mut Ui, level: &InputLevel, warn: bool) {
     let (rms, peak) = (level.rms_db(), level.peak_db());
@@ -205,6 +254,9 @@ impl App {
                         self.takes_panel(ui);
                     });
                 });
+        }
+        if self.tune_take().is_some() {
+            egui::Panel::bottom("tune-bar").show(ui, |ui| self.tune_bar(ui));
         }
         egui::CentralPanel::default().show(ui, |ui| {
             if self.session.is_none() {
@@ -831,6 +883,9 @@ impl App {
         let mut delete = None;
         let mut select = None;
         let mut harmonise = None;
+        let mut snap = None;
+        let mut tune = None;
+        let tuning = self.tune.as_ref().map(|m| m.take);
         for (i, t) in s.takes.iter_mut().enumerate() {
             let id = t.entry.id;
             let color = theme::take_color(id);
@@ -874,6 +929,49 @@ impl App {
                     });
                     if let Some(label) = t.entry.harmony_label() {
                         ui.label(RichText::new(format!("♫ {label}")).small().color(theme::TEXT_DIM));
+                    }
+                    let name = t.entry.name();
+                    if let Some(label) = t.entry.tuned_label() {
+                        ui.horizontal(|ui| {
+                            let mut on = tuning == Some(id);
+                            let editable = t.tune.is_some();
+                            ui.add_enabled_ui(editable, |ui| {
+                                let r = ui
+                                    .selectable_label(on, "Tune")
+                                    .on_hover_text(format!(
+                                        "Edit {name}'s notes on the plot: move, split, join, correct (Esc: done)"
+                                    ))
+                                    .on_disabled_hover_text(
+                                        "Its notes (tune.json) could not be read: it plays, but can't be edited",
+                                    );
+                                let l = format!("Tune {name}");
+                                r.widget_info(|| {
+                                    WidgetInfo::selected(WidgetType::Checkbox, editable, on, &l)
+                                });
+                                if r.clicked() {
+                                    on = !on;
+                                    tune = Some(id);
+                                }
+                            });
+                            ui.label(RichText::new(format!("♮ {label}")).small().color(theme::TEXT_DIM));
+                        });
+                    } else {
+                        let ready = recording_take.is_none() && t.analysed && t.audio.is_some();
+                        let r = ui
+                            .add_enabled(ready, egui::Button::new("Snap to scale…").small())
+                            .on_hover_text(format!(
+                                "Make a tuned copy of {name}: each note pulled to the nearest note of a scale"
+                            ))
+                            .on_disabled_hover_text(if recording_take.is_some() {
+                                "Not while recording"
+                            } else {
+                                "Analysing take…"
+                            });
+                        let l = format!("Snap {name} to a scale");
+                        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ready, &l));
+                        if r.clicked() {
+                            snap = Some(id);
+                        }
                     }
                     ui.horizontal(|ui| {
                         let name = t.entry.name();
@@ -944,6 +1042,113 @@ impl App {
         }
         if let Some(id) = harmonise {
             self.open_harmony(id);
+        }
+        if let Some(id) = snap {
+            self.open_snap(id);
+        }
+        if let Some(id) = tune {
+            self.toggle_tune(id);
+        }
+    }
+
+    /// Under the plot in tune mode: the take and scale, the gestures, and the amounts of the
+    /// selected notes.
+    fn tune_bar(&mut self, ui: &mut Ui) {
+        let Some(t) = self.tune_take() else { return };
+        let ts = t.tune.as_ref().unwrap();
+        let (id, scale) = (t.entry.id, ts.tuning.scale);
+        let sel = self
+            .tune
+            .as_ref()
+            .map(|m| m.selected.clone())
+            .unwrap_or_default();
+        let amounts = sel
+            .first()
+            .and_then(|&i| ts.tuning.notes.get(i))
+            .map(|n| (n.center, n.drift));
+        let (can_undo, can_redo) = self
+            .tune_history()
+            .map_or((false, false), |h| (h.can_undo(), h.can_redo()));
+        let rendering = ts.rendering();
+        let mut change_key = false;
+        let mut done = false;
+        let mut undo = None;
+        let mut set = (None, None);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Tuning take {id} · {}", scale.name())).strong());
+            if labeled_button(ui, true, "change…", "Change the scale of this take") {
+                change_key = true;
+            }
+            if rendering {
+                ui.spinner().on_hover_text("Rendering the edit");
+            }
+            ui.separator();
+            if labeled_button(ui, can_undo, "↶", "Undo the last tune edit (Ctrl+Z)") {
+                undo = Some(false);
+            }
+            if labeled_button(ui, can_redo, "↷", "Redo (Ctrl+Shift+Z)") {
+                undo = Some(true);
+            }
+            ui.separator();
+            if let Some((c, d)) = amounts {
+                ui.label(match sel.len() {
+                    1 => "1 note".to_string(),
+                    n => format!("{n} notes"),
+                });
+                let buf = self.tune.as_ref().and_then(|m| m.amounts);
+                let (mut c, mut d) = buf.unwrap_or((c * 100.0, d * 100.0));
+                for (name, v, help, which) in [
+                    ("Center", &mut c, "How far the selected notes move to their target", 0),
+                    ("Drift", &mut d, "How much of their slow drift (sagging, scooping) is flattened; vibrato is kept", 1),
+                ] {
+                    ui.label(name);
+                    let r = ui
+                        .add(egui::Slider::new(v, 0.0..=100.0).suffix(" %").fixed_decimals(0))
+                        .on_hover_text(help);
+                    let l = format!("{name} amount of the selected notes");
+                    r.widget_info(|| WidgetInfo::labeled(WidgetType::Slider, true, &l));
+                    // Applied when let go (or at once from the keyboard), not on every step.
+                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                        if which == 0 {
+                            set.0 = Some(*v / 100.0);
+                        } else {
+                            set.1 = Some(*v / 100.0);
+                        }
+                    }
+                }
+                if let Some(m) = &mut self.tune {
+                    m.amounts = (set == (None, None)).then_some((c, d)).filter(|_| {
+                        ui.input(|i| i.pointer.any_down())
+                    });
+                }
+            } else {
+                ui.label(RichText::new("Click a note to select it").color(theme::TEXT_DIM));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if labeled_button(ui, true, "Done", "Leave tune mode (Esc)") {
+                    done = true;
+                }
+            });
+        });
+        ui.label(
+            RichText::new(
+                "drag: move (snaps to scale) · Shift: free · click: select · Ctrl+click: add · \
+                 double-click: split · J: join · Ctrl+Z / Ctrl+Shift+Z: undo / redo · Esc: done",
+            )
+            .small()
+            .color(theme::TEXT_DIM),
+        );
+        if set != (None, None) {
+            self.tune_amounts(set.0, set.1);
+        }
+        if let Some(redo) = undo {
+            self.tune_undo(redo);
+        }
+        if change_key && let Some(m) = &mut self.tune {
+            m.change_key = Some(scale);
+        }
+        if done {
+            self.leave_tune();
         }
     }
 
@@ -1042,6 +1247,18 @@ impl App {
             rate: self.rate,
             overlay,
             summary,
+            tune: self.tune.as_ref().and_then(|m| {
+                let s = self.session.as_ref()?;
+                let ts = s.takes.get(s.take_index(m.take)?)?.tune.as_ref()?;
+                Some(TuneView {
+                    take: m.take,
+                    tuning: &ts.tuning,
+                    orig: &ts.orig_contour,
+                    selected: &m.selected,
+                    rendering: ts.dirty,
+                    render_failed: ts.error.is_some(),
+                })
+            }),
         };
         let r = plot::show(ui, &mut self.view, &input);
         if let Some(o) = r.offset {
@@ -1049,6 +1266,17 @@ impl App {
         }
         if let Some(f) = r.seek {
             self.seek(f);
+        }
+        match r.tune {
+            Some(TuneAction::Select { note, add }) => {
+                self.tune_select(note, add);
+                if let (Some(i), false) = (note, add) {
+                    self.audition_note(i);
+                }
+            }
+            Some(TuneAction::Move(to)) => self.tune_move(&to),
+            Some(TuneAction::Split { note, at }) => self.tune_split(note, at),
+            None => {}
         }
     }
 
@@ -1089,30 +1317,25 @@ impl App {
                      scale), keeping your timing, vibrato and tone.",
                 );
                 ui.add_space(6.0);
+                let was_chromatic = d.key.kind == ScaleKind::Chromatic;
+                scale_picker(ui, "harmony", &mut d.key, Some(d.detected));
+                if (d.key.kind == ScaleKind::Chromatic) != was_chromatic {
+                    // Steps count semitones in the chromatic scale, degrees otherwise.
+                    d.steps = d.key.default_harmony_steps();
+                }
+                let key = d.key;
                 egui::ComboBox::from_label("Interval")
-                    .selected_text(harmony::steps_name(d.steps))
+                    .selected_text(key.steps_name(d.steps))
                     .show_ui(ui, |ui| {
-                        for steps in [7, 5, 4, 3, 2, -2, -3, -4, -5, -7] {
-                            ui.selectable_value(&mut d.steps, steps, harmony::steps_name(steps));
-                        }
-                    });
-                let key_label = |k: MusicalKey| {
-                    if k == d.detected {
-                        format!("{} (detected)", k.name())
-                    } else {
-                        k.name()
-                    }
-                };
-                egui::ComboBox::from_label("Key")
-                    .selected_text(key_label(d.key))
-                    .show_ui(ui, |ui| {
-                        for k in MusicalKey::all() {
-                            ui.selectable_value(&mut d.key, k, key_label(k));
+                        for &steps in key.harmony_steps() {
+                            ui.selectable_value(&mut d.steps, steps, key.steps_name(steps));
                         }
                     });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Make harmony").clicked() {
+                    if ui.button("Make harmony").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
                         choice = Some(true);
                     }
                     if ui.button("Cancel").clicked()
@@ -1127,6 +1350,73 @@ impl App {
                 Some(false) => self.harmony = None,
                 None if r.should_close() => self.harmony = None,
                 None => {}
+            }
+        }
+
+        if let Some(d) = &mut self.snap {
+            let mut choice = None;
+            let r = egui::Modal::new(egui::Id::new("snap")).show(ctx, |ui| {
+                ui.heading(format!("Snap take {} to a scale", d.source));
+                ui.label(format!(
+                    "Makes a new take where every sung note is pulled to the nearest note of the \
+                     scale. Take {} is kept as it is. Your vibrato and slides stay; only each \
+                     note's pitch centre moves. Open the new take with Tune to move notes, split \
+                     or join them, or change how strongly each one is corrected.",
+                    d.source
+                ));
+                ui.add_space(6.0);
+                scale_picker(ui, "snap", &mut d.scale, Some(d.detected));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Snap").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        choice = Some(true);
+                    }
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        choice = Some(false);
+                    }
+                });
+            });
+            match choice {
+                Some(true) => self.snap_take(),
+                Some(false) => self.snap = None,
+                None if r.should_close() => self.snap = None,
+                None => {}
+            }
+        }
+
+        if let Some(m) = &mut self.tune
+            && let Some(scale) = &mut m.change_key
+        {
+            let mut choice = None;
+            let r = egui::Modal::new(egui::Id::new("change-key")).show(ctx, |ui| {
+                ui.heading(format!("Change the scale of take {}", m.take));
+                ui.label(
+                    "Notes you moved by hand keep their pitch; the others snap to the new scale.",
+                );
+                ui.add_space(6.0);
+                scale_picker(ui, "change-key", scale, None);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        choice = Some(true);
+                    }
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        choice = Some(false);
+                    }
+                });
+            });
+            let scale = *scale;
+            if choice.is_some() || r.should_close() {
+                m.change_key = None;
+            }
+            if choice == Some(true) {
+                self.tune_rekey(scale);
             }
         }
 

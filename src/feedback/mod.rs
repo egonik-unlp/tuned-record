@@ -286,6 +286,18 @@ fn split_run(v: &[f32], departure: usize) -> Vec<(usize, usize)> {
     out
 }
 
+/// The pitch (fractional MIDI) of the voiced frames of `contour` within song frames
+/// `[start, end)`, measured as [`notes`] measures a note: the median of its central part.
+/// `None` when no frame there is voiced.
+pub fn note_pitch(contour: &Contour, start: i64, end: i64) -> Option<f32> {
+    let v: Vec<f32> = contour
+        .index_range(start, end)
+        .filter_map(|i| contour.voiced(i))
+        .map(hz_to_midi)
+        .collect();
+    (!v.is_empty()).then(|| core_median(&v))
+}
+
 /// Median of the central [`NOTE_CORE`] share of a note's frames.
 fn core_median(v: &[f32]) -> f32 {
     let trim = ((v.len() as f32 * (1.0 - NOTE_CORE) / 2.0) as usize).min((v.len() - 1) / 2);

@@ -1,6 +1,10 @@
 //! Application state and event handling. Drawing lives in `panels.rs` and `plot.rs`.
 
-use std::collections::VecDeque;
+mod tune;
+
+pub use tune::{SnapDialog, TuneHistory, TuneMode};
+
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -10,7 +14,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Key, Modifiers};
 
 use super::plot::PlotView;
-use super::session::{Pass, Session, Stretched, TakeState};
+use super::session::{Pass, Session, Stretched, TakeState, TuneState};
 use crate::audio::engine::{Command, Engine, device_of};
 use crate::audio::latency::{click_track, residual_by_xcorr};
 use crate::audio::mixer::{Audio, Playback, Track};
@@ -18,7 +22,7 @@ use crate::audio::speed::{Ratio, step_speed};
 use crate::config::Config;
 use crate::feedback::Band;
 use crate::pitch::contour::Contour;
-use crate::pitch::harmony::{self, MusicalKey};
+use crate::pitch::harmony::{self, Scale};
 use crate::pitch::level::{InputLevel, QuietWatch};
 use crate::pitch::live::HOP as LIVE_HOP;
 use crate::pitch::live_thread::{self, LivePoint};
@@ -95,9 +99,9 @@ pub struct PendingSpeed {
 /// Choosing how to turn a take into a harmony.
 pub struct HarmonyDialog {
     pub source: u32,
-    pub key: MusicalKey,
+    pub key: Scale,
     /// Key detected from the take, shown as the suggestion.
-    pub detected: MusicalKey,
+    pub detected: Scale,
     /// Scale degrees to move (2 = a 3rd above).
     pub steps: i32,
 }
@@ -135,6 +139,13 @@ pub struct App {
     pub selected_take: Option<u32>,
     pub confirm_delete: Option<u32>,
     pub harmony: Option<HarmonyDialog>,
+    pub snap: Option<SnapDialog>,
+    /// Tune mode: the tuned take whose notes are edited on the plot.
+    pub tune: Option<TuneMode>,
+    tune_histories: HashMap<u32, TuneHistory>,
+    tune_audition: Option<tune::PendingAudition>,
+    /// The tune renderer's queue (region re-renders, original audio loads).
+    tune_jobs: Sender<Job>,
     pub calibration: Option<Calibration>,
     pub audio_dialog: bool,
     /// Set when the devices dialog opens: the device lists are re-read once.
@@ -166,7 +177,10 @@ impl App {
         let (jobs, job_rx) = unbounded();
         let (worker_tx, worker_rx) = unbounded();
         let c = ctx.clone();
-        worker::spawn(job_rx, worker_tx, move || c.request_repaint());
+        worker::spawn(job_rx, worker_tx.clone(), move || c.request_repaint());
+        let (tune_jobs, tune_job_rx) = unbounded();
+        let c = ctx.clone();
+        worker::spawn_tune_renderer(tune_job_rx, worker_tx, move || c.request_repaint());
 
         let mut app = Self {
             config,
@@ -192,6 +206,11 @@ impl App {
             selected_take: None,
             confirm_delete: None,
             harmony: None,
+            snap: None,
+            tune: None,
+            tune_histories: tune::histories(),
+            tune_audition: None,
+            tune_jobs,
             calibration: None,
             audio_dialog: false,
             rescan_devices: false,
@@ -356,16 +375,28 @@ impl App {
             return;
         };
         let (start, end) = (t.entry.start_frame, t.entry.start_frame + t.frames());
+        self.listen_range(
+            id,
+            start - self.secs(PREROLL_SECS),
+            end + self.secs(TAIL_SECS),
+        );
+    }
+
+    /// Plays song frames `[start, end)` of one take with the backing, then stops.
+    fn listen_range(&mut self, id: u32, start: i64, end: i64) {
+        if self.recording() || !self.transport_ready() || !self.speed.is_one() {
+            return;
+        }
         self.send(Command::Stop);
         self.audition = Some(Audition {
             take: id,
-            end: end + self.secs(TAIL_SECS),
+            end,
             started: false,
         });
         self.loop_range = None;
         self.send(Command::SetLoop(None));
         self.push_playback();
-        self.send(Command::Seek((start - self.secs(PREROLL_SECS)).max(0)));
+        self.send(Command::Seek(start.max(0)));
         self.pass.reset();
         self.send(Command::Play);
     }
@@ -772,6 +803,9 @@ impl App {
         self.session = Some(s);
         self.selected_take = None;
         self.audition = None;
+        self.tune = None;
+        self.tune_histories.clear();
+        self.tune_audition = None;
         self.loop_range = None;
         self.send(Command::SetLoop(None));
         self.pass.reset();
@@ -849,6 +883,7 @@ impl App {
                 if self.audition.is_some_and(|a| a.take == id) {
                     self.send(Command::Stop);
                 }
+                self.forget_tune(id);
                 self.push_playback();
             }
             Err(e) => self.error(format!("Could not delete take {id}: {e:#}")),
@@ -870,7 +905,7 @@ impl App {
                     source,
                     key,
                     detected: key,
-                    steps: 2,
+                    steps: key.default_harmony_steps(),
                 })
             }
             None => self.error(format!("Take {source} has no sung notes to harmonise.")),
@@ -892,19 +927,8 @@ impl App {
             return;
         };
         let (contour, start_frame) = (t.contour.clone(), t.entry.start_frame);
-        // The id is taken now, so a take recorded meanwhile gets the next one.
-        let id = s.project.manifest.next_take_id;
-        s.project.manifest.next_take_id += 1;
-        if let Some(err) = s.save_now() {
-            self.error(err);
-        }
+        let id = self.reserve_take_id();
         let s = self.session.as_ref().unwrap();
-        if let Some(ctl) = &self.disk_ctl {
-            let _ = ctl.send(DiskControl::SetTarget {
-                takes_dir: s.project.takes_dir(),
-                next_id: s.project.manifest.next_take_id,
-            });
-        }
         let _ = self.jobs.send(Job::Harmonise {
             id,
             source: d.source,
@@ -918,7 +942,7 @@ impl App {
         });
         self.hint(format!(
             "Making take {id}: {} take {} in {}…",
-            harmony::steps_name(d.steps),
+            d.key.steps_name(d.steps),
             d.source,
             d.key.name()
         ));
@@ -1180,13 +1204,11 @@ impl App {
                             self.error(err);
                         }
                         let s = self.session.as_mut().unwrap();
-                        s.takes.push(TakeState {
+                        s.takes.push(TakeState::new(
                             entry,
-                            audio: None,
-                            contour: Contour::new(start_frame, LIVE_HOP as u32),
-                            analysed: false,
-                            scores: Vec::new(),
-                        });
+                            None,
+                            Contour::new(start_frame, LIVE_HOP as u32),
+                        ));
                     }
                 }
                 DiskEvent::Finished { id, .. } => {
@@ -1269,6 +1291,9 @@ impl App {
                             scores: t.scores,
                             audio: Some(t.audio.clone()),
                             entry: t.entry,
+                            tune: t
+                                .tune
+                                .map(|(tuning, c)| TuneState::new(tuning, c, None, rate)),
                         });
                         if needs_analysis {
                             let f0_path = s.project.take_file(id, "f0");
@@ -1403,13 +1428,11 @@ impl App {
                     let at = s.takes.partition_point(|t| t.entry.id < id);
                     s.takes.insert(
                         at,
-                        TakeState {
+                        TakeState::new(
                             entry,
-                            audio: Some(audio.clone()),
-                            contour: Contour::new(start_frame, LIVE_HOP as u32),
-                            analysed: false,
-                            scores: Vec::new(),
-                        },
+                            Some(audio.clone()),
+                            Contour::new(start_frame, LIVE_HOP as u32),
+                        ),
                     );
                     let _ = self.jobs.send(Job::AnalyseTake {
                         id,
@@ -1421,6 +1444,18 @@ impl App {
                     self.selected_take = Some(id);
                     self.push_playback();
                     self.hint(format!("Take {id} added: {label}."));
+                }
+                WorkerEvent::Tuned {
+                    project_dir,
+                    entry,
+                    audio,
+                    orig,
+                    orig_contour,
+                    tuning,
+                } => self.tuned(project_dir, entry, audio, orig, orig_contour, tuning),
+                WorkerEvent::Retuned { id, ticket, result } => self.retuned(id, ticket, result),
+                WorkerEvent::OriginalLoaded { id, path, result } => {
+                    self.original_loaded(id, path, result)
                 }
                 WorkerEvent::Exported(r) => {
                     if let Some(d) = &mut self.export {
@@ -1439,11 +1474,29 @@ impl App {
             || self.export.is_some()
             || self.calibration.is_some()
             || self.harmony.is_some()
+            || self.snap.is_some()
+            || self.tune.as_ref().is_some_and(|m| m.change_key.is_some())
         {
             return; // dialogs own the keyboard
         }
         let no_focus = ctx.memory(|m| m.focused().is_none());
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if self.tune.is_some() {
+            // Tune mode only; outside it these keys keep their meaning. Ctrl+Shift+Z first: a
+            // plain Ctrl+Z pattern also matches it.
+            if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) {
+                self.tune_undo(true);
+            }
+            if pressed(Modifiers::COMMAND, Key::Z) {
+                self.tune_undo(false);
+            }
+            if pressed(Modifiers::NONE, Key::J) {
+                self.tune_join();
+            }
+            if pressed(Modifiers::NONE, Key::Escape) {
+                self.leave_tune();
+            }
+        }
         if pressed(Modifiers::NONE, Key::Space) {
             self.toggle_play();
         }

@@ -121,10 +121,151 @@ pub fn transpose(
     })
 }
 
+/// Original audio transposed on each side of a re-rendered region, so the stretcher has settled
+/// by the time the region starts and has not yet wound down when it ends.
+pub const REGION_CONTEXT_SECS: f32 = 0.1;
+/// Crossfade between the previous render and the new region at each of its ends.
+pub const SPLICE_FADE_SECS: f32 = 0.01;
+
+/// `render` (a [`transpose`] of `orig`) with frames `[a, b)` transposed again from `orig` by
+/// `semitones(k)` (`k` counts frames of `orig`). Frames outside `[a, b)` are copied from
+/// `render` unchanged; inside, the new audio is crossfaded in over [`SPLICE_FADE_SECS`] at each
+/// end that is not an end of the take. `progress` as in [`render`].
+pub fn transpose_region(
+    orig: &Audio,
+    render: &Audio,
+    rate: u32,
+    (a, b): (usize, usize),
+    semitones: impl Fn(usize) -> f32,
+    progress: impl FnMut(f32) -> bool,
+) -> Option<Audio> {
+    let ch = orig.channels.max(1);
+    let n = orig.frames().min(render.frames());
+    let (a, b) = (a.min(n), b.min(n));
+    let mut out = Audio {
+        channels: render.channels,
+        samples: render.samples.clone(),
+    };
+    if a >= b {
+        return Some(out);
+    }
+    let context = (REGION_CONTEXT_SECS * rate as f32) as usize;
+    let (lo, hi) = (a.saturating_sub(context), (b + context).min(n));
+    let slice = Audio {
+        channels: ch,
+        samples: orig.samples[lo * ch..hi * ch].to_vec(),
+    };
+    let new = transpose(&slice, rate, |k| semitones(lo + k), progress)?;
+    let fade = ((SPLICE_FADE_SECS * rate as f32) as usize).min((b - a) / 2);
+    for f in a..b {
+        // Weight of the new audio: raised-cosine ramps in from `a` and out to `b`. Equal gain,
+        // not equal power: old and new are nearly the same signal near the seams.
+        let ramp = |d: usize| {
+            if fade == 0 || d >= fade {
+                1.0
+            } else {
+                let t = (d as f32 + 0.5) / fade as f32;
+                0.5 - 0.5 * (std::f32::consts::PI * t).cos()
+            }
+        };
+        let w =
+            (if a == 0 { 1.0 } else { ramp(f - a) }) * (if b == n { 1.0 } else { ramp(b - 1 - f) });
+        for c in 0..ch {
+            let o = &mut out.samples[f * ch + c];
+            *o = *o * (1.0 - w) + new.samples[(f - lo) * ch + c] * w;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pitch::live::{LiveDetector, LiveFrame};
+
+    /// A sung-like line: half-second notes with vibrato and a few harmonics, each ending in an
+    /// 80 ms pause.
+    fn voice(secs: f32) -> Audio {
+        let (half, pause) = (RATE as usize / 2, RATE as usize * 8 / 100);
+        let mut phase = 0f32;
+        Audio::mono(
+            (0..(secs * RATE as f32) as usize)
+                .map(|i| {
+                    if i % half >= half - pause {
+                        return 0.0;
+                    }
+                    let t = i as f32 / RATE as f32;
+                    let midi = 57.0
+                        + ((t * 2.0) as i32 % 5) as f32
+                        + 0.2 * (std::f32::consts::TAU * 5.5 * t).sin();
+                    phase += std::f32::consts::TAU * 440.0 * 2f32.powf((midi - 69.0) / 12.0)
+                        / RATE as f32;
+                    0.3 * (phase.sin() + 0.5 * (2.0 * phase).sin() + 0.25 * (3.0 * phase).sin())
+                })
+                .collect(),
+        )
+    }
+
+    fn rms(v: &[f32]) -> f32 {
+        (v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / v.len().max(1) as f64).sqrt() as f32
+    }
+
+    #[test]
+    fn region_splice_joins_inaudibly_in_pauses() {
+        let orig = voice(4.0);
+        let n = orig.frames();
+        let (half, pause) = (RATE as usize / 2, RATE as usize * 8 / 100);
+        let old_shift = |k: usize| ((k / half) % 3) as f32 * 0.2 - 0.2;
+        let old = transpose(&orig, RATE, old_shift, |_| true).unwrap();
+        // The note in [1.5 s, 2 s) is moved; the region runs between the middles of the pauses
+        // before the previous note and after the next one.
+        let new_shift = |k: usize| {
+            if (3 * half..4 * half).contains(&k) {
+                0.7
+            } else {
+                old_shift(k)
+            }
+        };
+        let (a, b) = (2 * half - pause / 2, 5 * half - pause / 2);
+        let spliced = transpose_region(&orig, &old, RATE, (a, b), new_shift, |_| true).unwrap();
+        assert_eq!(spliced.frames(), n);
+        // Outside the region: the previous render, sample for sample.
+        assert!(spliced.samples[..a] == old.samples[..a]);
+        assert!(spliced.samples[b..] == old.samples[b..]);
+        // Across each seam the 5 ms level follows a full render of the new shift: no dip or
+        // jump above -25 dB of the take's level. (The waveforms differ: the region is a
+        // phase-rotated copy, see design.md.)
+        let full = transpose(&orig, RATE, new_shift, |_| true).unwrap();
+        let level = rms(&full.samples);
+        let env = |v: &[f32], c: usize| rms(&v[c - 120..c + 120]);
+        for seam in [a, b] {
+            let worst = (seam - RATE as usize / 40..seam + RATE as usize / 40)
+                .step_by(48)
+                .map(|c| (env(&spliced.samples, c) - env(&full.samples, c)).abs() / level)
+                .fold(0.0, f32::max);
+            let db = 20.0 * worst.max(1e-9).log10();
+            assert!(db < -25.0, "seam at {seam}: {db:.1} dB");
+        }
+        // The moved note itself has the new pitch: same level as the full render.
+        let note = 3 * half + half / 4..4 * half - pause - half / 8;
+        let ratio = rms(&spliced.samples[note.clone()]) / rms(&full.samples[note]);
+        assert!((ratio - 1.0).abs() < 0.05, "level ratio {ratio}");
+    }
+
+    #[test]
+    fn region_at_the_take_edges_needs_no_fade() {
+        let orig = voice(1.0);
+        let old = transpose(&orig, RATE, |_| 0.0, |_| true).unwrap();
+        let n = orig.frames();
+        let out = transpose_region(&orig, &old, RATE, (0, n), |_| 0.5, |_| true).unwrap();
+        let full = transpose(&orig, RATE, |_| 0.5, |_| true).unwrap();
+        assert!(
+            out.samples == full.samples,
+            "the whole take is a full render"
+        );
+        assert!(transpose_region(&orig, &old, RATE, (0, n), |_| 0.5, |_| false).is_none());
+    }
+
     use crate::pitch::note::cents_between;
 
     #[test]

@@ -83,6 +83,51 @@ through your interface's direct monitoring.
 
 Settings and takes are saved continuously; takes are written to disk while recording.
 
+## Tuning a take
+
+**Snap to scale…** on a take's row makes a tuned copy of it. Pick the scale (tonic plus
+chromatic, major, natural minor or harmonic minor); the key detected from what you sang is the
+default. Every sung note is pulled to the nearest note of that scale. Your vibrato, wobble and
+slides stay around the new pitch, timing and length don't change, and formants are kept. The
+source take is never touched. The tuned take keeps its own copy of the original audio, so it
+stays editable after you delete the take it came from. It appears as
+`tuned take 3 · A harmonic minor`.
+
+**Tune** on the tuned take's row opens tune mode. The plot shows the take's notes as blocks at
+their target pitches over the lines of its scale (the tonic heavier). The tuned pitch line goes
+through the blocks and the original is dashed underneath. Everything else is dimmed. Hover a
+note to read it, e.g. `E4 −23 ¢ → E4` (sung → target), then its amounts. A dot on a block marks
+a note you edited by hand.
+
+| Gesture | What it does |
+|---|---|
+| drag a note up/down | move it, snapped to the scale's notes; drags the whole selection if it's selected |
+| Shift + drag | move it freely, to the cent |
+| click a note | select it and hear it (while stopped) |
+| Ctrl + click | add to / remove from the selection |
+| double-click a note | split it there; each half gets its own sung pitch |
+| J | join the two selected neighbouring notes |
+| Ctrl+Z / Ctrl+Shift+Z | undo / redo (moves, amounts, splits, joins, key changes) |
+| Esc or **Done** | leave tune mode |
+| drag empty space, Ctrl+drag | pan, transpose the guide: as outside tune mode |
+
+The bar under the plot shows the take and its scale. **change…** picks another scale: notes you
+edited by hand keep their pitch, the rest snap to the new one. With notes selected, the bar also
+has two sliders:
+
+- **Center** (100 % by default): how far each note moves from where you sang it to its target.
+  At 50 %, a note 40 ¢ flat ends up 20 ¢ flat.
+- **Drift** (0 % by default): how much of the note's slow pitch movement (sagging, scooping into
+  it) is flattened. Vibrato is kept.
+
+The plot follows every edit at once. Only the edited notes and their neighbours are rendered
+again, out to the nearest pause in your singing, so the new audio plays within about a second
+and the rest of the take doesn't change. A line under the plot marks the span still rendering.
+A note you drop or click is played once with the backing. Undo history lasts while the project
+is open.
+
+**Export** writes a tuned take like any other take: its current sound, mono, from song t=0.
+
 ## Keyboard
 
 | Key | Action |
@@ -103,6 +148,9 @@ Settings and takes are saved continuously; takes are written to disk while recor
 | Ctrl+E | export |
 | Delete | delete the selected take (asks first) |
 | Tab / Enter | move between controls / activate |
+| J | tune mode: join the two selected notes |
+| Ctrl+Z / Ctrl+Shift+Z | tune mode: undo / redo |
+| Esc | tune mode: done |
 
 ## Windows
 
