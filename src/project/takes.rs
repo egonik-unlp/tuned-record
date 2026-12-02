@@ -14,6 +14,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 
 use crate::audio::engine::{BlockKind, MicStream};
 use crate::feedback::PhraseScore;
+use crate::pitch::tune::{TUNING_FORMAT, Tuning};
 
 pub fn take_path(dir: &Path, id: u32, ext: &str) -> PathBuf {
     dir.join(format!("take-{id:03}.{ext}"))
@@ -56,6 +57,24 @@ pub fn load_scores(path: &Path) -> Vec<PhraseScore> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
+}
+
+/// Writes a tuned take's notes (temp file + rename, so a crash never leaves half a file).
+pub fn save_tuning(path: &Path, tuning: &Tuning) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(tuning)?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub fn load_tuning(path: &Path) -> Result<Tuning> {
+    let t: Tuning = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    anyhow::ensure!(
+        t.format <= TUNING_FORMAT,
+        "made by a newer version (format {})",
+        t.format
+    );
+    Ok(t)
 }
 
 pub enum DiskControl {

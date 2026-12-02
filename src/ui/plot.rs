@@ -1,7 +1,8 @@
 //! The pitch plot: note grid, fixed playhead, the target (reference or a take, transposed) as note
 //! bars with their in-tune corridor and a marker at the playhead, the raw reference dimmed beneath
 //! (solid past / dashed ghost ahead), take contours, the live line coloured by deviation band, and
-//! phrase score labels.
+//! phrase score labels. In tune mode, a tuned take's notes as blocks to move, split and select,
+//! over the lines of its scale.
 
 use std::collections::VecDeque;
 
@@ -16,6 +17,7 @@ use crate::pitch::contour::Contour;
 use crate::pitch::live::{BRIDGE_GAP_SECS, BRIDGE_SEMITONES, HOP as LIVE_HOP};
 use crate::pitch::live_thread::LivePoint;
 use crate::pitch::note::{cents_between, hz_to_midi, note_label};
+use crate::pitch::tune::{TuneNote, Tuning};
 
 /// Playhead position as a fraction of the plot width.
 pub const PLAYHEAD_FRAC: f32 = 0.35;
@@ -29,6 +31,11 @@ const SCORE_LANE: f32 = 22.0;
 const TICK_LANE: f32 = 16.0;
 /// Height of a note bar, in semitones.
 const BAR_ST: f32 = 0.33;
+/// Height of a tune-mode note block, in semitones (and at least this many points).
+const BLOCK_ST: f32 = 0.6;
+const BLOCK_MIN_PX: f32 = 8.0;
+/// What stays of other layers' colours in tune mode.
+const TUNE_DIM: f32 = 0.35;
 
 pub struct PlotView {
     pub center: f32,
@@ -43,12 +50,41 @@ pub struct PlotView {
     drag: Option<Drag>,
 }
 
-#[derive(Clone, Copy)]
 enum Drag {
     /// Ctrl-drag: transposing the target. Offset at the start, accumulated upward pixels.
     Transpose { start_offset: i32, accum: f32 },
     /// Plain drag: moving the view. Playhead at the start, accumulated horizontal pixels.
     Pan { start_frame: i64, accum_x: f32 },
+    /// Tune mode, a drag that started on a note: moving notes (indices) from their targets at
+    /// the start, by accumulated semitones.
+    MoveNotes {
+        notes: Vec<usize>,
+        start: Vec<f32>,
+        accum: f32,
+    },
+}
+
+/// Where dragged notes land: snapped to the scale, or to the cent with Shift (`free`).
+fn moved_targets(
+    notes: &[usize],
+    start: &[f32],
+    accum: f32,
+    tuning: &Tuning,
+    free: bool,
+) -> Vec<(usize, f32)> {
+    notes
+        .iter()
+        .zip(start)
+        .map(|(&i, &t)| {
+            let to = t + accum;
+            let to = if free {
+                (to * 100.0).round() / 100.0
+            } else {
+                tuning.scale.nearest(to) as f32
+            };
+            (i, to)
+        })
+        .collect()
 }
 
 impl Default for PlotView {
@@ -107,6 +143,30 @@ pub struct PlotInput<'a> {
     pub overlay: Option<String>,
     /// Text alternative for screen readers.
     pub summary: String,
+    pub tune: Option<TuneView<'a>>,
+}
+
+/// Tune mode: the tuned take whose notes are drawn as editable blocks.
+pub struct TuneView<'a> {
+    pub take: u32,
+    pub tuning: &'a Tuning,
+    /// The contour of the take it was tuned from (drawn dimmed and dashed).
+    pub orig: &'a Contour,
+    pub selected: &'a [usize],
+    /// Song frames whose new audio is still being rendered.
+    pub rendering: Option<(i64, i64)>,
+    /// The last render failed.
+    pub render_failed: bool,
+}
+
+/// A tune-mode gesture on the plot, for the app to apply.
+pub enum TuneAction {
+    /// Click on a note (`add` with Ctrl), or on empty space (`None`: clear the selection).
+    Select { note: Option<usize>, add: bool },
+    /// Notes dropped at new targets.
+    Move(Vec<(usize, f32)>),
+    /// Double-click on a note.
+    Split { note: usize, at: i64 },
 }
 
 /// What the user asked for on the plot this frame.
@@ -116,6 +176,33 @@ pub struct PlotResponse {
     pub offset: Option<i32>,
     /// Song frame to move the playhead to, from a click, drag or horizontal scroll.
     pub seek: Option<i64>,
+    pub tune: Option<TuneAction>,
+}
+
+/// A note's pitch as `E4 −23 ¢` (no cents when within half a cent of the note).
+fn pitch_label(midi: f32) -> String {
+    let n = midi.round() as i32;
+    let cents = ((midi - n as f32) * 100.0).round();
+    if cents == 0.0 {
+        note_label(n)
+    } else {
+        format!("{} {:+.0} ¢", note_label(n), cents).replace('-', "−")
+    }
+}
+
+/// Hover readout of a tune note.
+fn note_readout(n: &TuneNote) -> String {
+    let mut s = format!(
+        "{} → {}\ncenter {:.0} % · drift {:.0} %",
+        pitch_label(n.sung),
+        pitch_label(n.target),
+        n.center * 100.0,
+        n.drift * 100.0
+    );
+    if n.manual {
+        s.push_str("\nedited by hand");
+    }
+    s
 }
 
 fn tick_label(frames: i64, rate: f32, tenths: bool) -> String {
@@ -150,6 +237,8 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
     let t0 = frame_at(area.left());
     let t1 = frame_at(area.right());
     let session = input.session;
+    // Everything but the tuned take recedes in tune mode.
+    let dim = if input.tune.is_some() { TUNE_DIM } else { 1.0 };
     let offset = session.map_or(0.0, |s| s.offset());
     let target = session.and_then(|s| s.target());
     // The reference is drawn transposed only when it is what the singer aims at.
@@ -214,18 +303,77 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
             out.seek = Some(frame_at(playhead_x - scroll.x).max(0));
         }
     }
+    // Tune mode: which note block (index) is under a point, by the targets drawn this frame.
+    let center_now = view.center + view.shift;
+    let tune = input.tune.as_ref();
+    let block_half = (BLOCK_ST * row_h).max(BLOCK_MIN_PX) / 2.0;
+    let drawn_target = |view_drag: &Option<Drag>, i: usize, free: bool| -> f32 {
+        let t = tune.unwrap().tuning;
+        if let Some(Drag::MoveNotes {
+            notes,
+            start,
+            accum,
+        }) = view_drag
+            && let Some(k) = notes.iter().position(|&n| n == i)
+        {
+            return moved_targets(&notes[k..=k], &start[k..=k], *accum, t, free)[0].1;
+        }
+        t.notes[i].target
+    };
+    let note_at = |view_drag: &Option<Drag>, p: Pos2| -> Option<usize> {
+        let t = tune?.tuning;
+        let f = frame_at(p.x);
+        let i = t.note_at(f)?;
+        let y = area.center().y - (drawn_target(view_drag, i, false) - center_now) * row_h;
+        ((p.y - y).abs() <= block_half + 3.0).then_some(i)
+    };
+    let (shift_held, ctrl_held) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+    let pointer = resp.interact_pointer_pos();
+    let hit = pointer.and_then(|p| note_at(&view.drag, p));
     if resp.double_clicked() {
-        view.shift = 0.0;
-    } else if resp.clicked()
-        && input.can_seek
-        && let Some(p) = resp.interact_pointer_pos()
-    {
-        out.seek = Some(frame_at(p.x).max(0));
+        match (hit, tune) {
+            (Some(note), Some(_)) => {
+                out.tune = Some(TuneAction::Split {
+                    note,
+                    at: frame_at(pointer.unwrap().x),
+                })
+            }
+            _ => view.shift = 0.0,
+        }
+    } else if resp.clicked() {
+        if tune.is_some() {
+            out.tune = Some(TuneAction::Select {
+                note: hit,
+                add: ctrl_held,
+            });
+        }
+        if hit.is_none()
+            && input.can_seek
+            && let Some(p) = pointer
+        {
+            out.seek = Some(frame_at(p.x).max(0));
+        }
     }
     let session_offset = session.map(|s| s.project.manifest.guide.offset_cents);
     if resp.drag_started() {
-        view.drag = match (ui.input(|i| i.modifiers.command), session_offset) {
-            (true, Some(start_offset)) => Some(Drag::Transpose {
+        let origin = ui.input(|i| i.pointer.press_origin());
+        let on_note = origin.and_then(|p| note_at(&None, p));
+        view.drag = match (on_note, ctrl_held, session_offset) {
+            (Some(i), _, _) => {
+                let (t, sel) = (tune.unwrap().tuning, tune.unwrap().selected);
+                // A drag on a selected note moves the whole selection.
+                let notes = if sel.contains(&i) {
+                    sel.to_vec()
+                } else {
+                    vec![i]
+                };
+                Some(Drag::MoveNotes {
+                    start: notes.iter().map(|&n| t.notes[n].target).collect(),
+                    notes,
+                    accum: 0.0,
+                })
+            }
+            (None, true, Some(start_offset)) => Some(Drag::Transpose {
                 start_offset,
                 accum: 0.0,
             }),
@@ -238,6 +386,7 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
     if resp.dragged() {
         let d = resp.drag_delta();
         match &mut view.drag {
+            Some(Drag::MoveNotes { accum, .. }) => *accum -= d.y / row_h,
             // Snapped to semitones, free with Shift.
             Some(Drag::Transpose {
                 start_offset,
@@ -266,6 +415,20 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
         }
     }
     if resp.drag_stopped() {
+        if let (
+            Some(Drag::MoveNotes {
+                notes,
+                start,
+                accum,
+            }),
+            Some(t),
+        ) = (&view.drag, tune)
+        {
+            let to = moved_targets(notes, start, *accum, t.tuning, shift_held);
+            if to.iter().zip(start).any(|((_, a), b)| a != b) {
+                out.tune = Some(TuneAction::Move(to));
+            }
+        }
         view.drag = None;
     }
 
@@ -348,6 +511,25 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
         }
     }
 
+    // Tune mode: the scale's notes as thin rules behind everything, the tonic heavier.
+    if let Some(t) = tune {
+        let scale = t.tuning.scale;
+        for m in lo..=hi {
+            if !scale.contains(m) {
+                continue;
+            }
+            let y = y_of(m as f32);
+            let tonic = m.rem_euclid(12) == scale.tonic as i32;
+            painter.line_segment(
+                [Pos2::new(area.left(), y), Pos2::new(area.right(), y)],
+                Stroke::new(
+                    if tonic { 2.0 } else { 1.0 },
+                    theme::GRID_LABEL.gamma_multiply(if tonic { 0.45 } else { 0.25 }),
+                ),
+            );
+        }
+    }
+
     // Step so that contours are drawn with about one point per pixel.
     let step_for = |c: &Contour| ((rate / pps / c.hop.max(1) as f32).floor() as usize).max(1);
 
@@ -373,7 +555,7 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
             let m = n.midi + offset / 100.0;
             let (a, b) = x_span(n);
             let r = Rect::from_x_y_ranges(a..=b, y_of(m + half / 100.0)..=y_of(m - half / 100.0));
-            painter.rect_filled(r, 0.0, color);
+            painter.rect_filled(r, 0.0, color.gamma_multiply(dim));
         }
     }
 
@@ -404,8 +586,13 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
                 },
             );
         }
-        for t in s.takes.iter().filter(|t| t.entry.visible) {
-            let color = theme::take_color(t.entry.id);
+        let tuned_id = tune.map(|t| t.take);
+        for t in s
+            .takes
+            .iter()
+            .filter(|t| t.entry.visible && Some(t.entry.id) != tuned_id)
+        {
+            let color = theme::take_color(t.entry.id).gamma_multiply(dim);
             draw_contour(
                 &painter,
                 &t.contour,
@@ -447,12 +634,12 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
         if split > a {
             let r = Rect::from_x_y_ranges(a..=split, y0..=y1);
             if reached {
-                painter.rect_filled(r, 2.0, theme::BAR_REACHED);
+                painter.rect_filled(r, 2.0, theme::BAR_REACHED.gamma_multiply(dim));
             } else {
                 painter.rect_stroke(
                     r,
                     2.0,
-                    Stroke::new(1.5, theme::BAR),
+                    Stroke::new(1.5, theme::BAR.gamma_multiply(dim)),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -468,7 +655,7 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
             ];
             painter.extend(Shape::dashed_line(
                 &pts,
-                Stroke::new(1.5, theme::BAR_GHOST),
+                Stroke::new(1.5, theme::BAR_GHOST.gamma_multiply(dim)),
                 5.0,
                 3.0,
             ));
@@ -481,6 +668,70 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
                 FontId::proportional(13.0),
                 theme::BAR_REACHED,
             );
+        }
+    }
+
+    // Tune mode: the original contour dimmed and dashed, the note blocks at their targets (as
+    // dragged), the predicted contour through them, selection outlines and hand-edited dots.
+    if let (Some(t), Some(s)) = (tune, session)
+        && let Some(take) = s.take_index(t.take).map(|i| &s.takes[i])
+    {
+        let color = theme::take_color(t.take);
+        draw_contour(
+            &painter,
+            t.orig,
+            t0,
+            t1,
+            step_for(t.orig),
+            0.0,
+            &x_of,
+            &y_of,
+            |_| ContourStyle::Dashed(color.gamma_multiply(0.45), 1.0),
+        );
+        let a = t.tuning.notes.partition_point(|n| n.end <= t0);
+        let b = t.tuning.notes.partition_point(|n| n.start < t1);
+        for i in a..b.max(a) {
+            let n = &t.tuning.notes[i];
+            let y = y_of(drawn_target(&view.drag, i, shift_held));
+            let r = Rect::from_x_y_ranges(
+                x_of(n.start).max(area.left())..=x_of(n.end).min(area.right()),
+                y - block_half..=y + block_half,
+            );
+            painter.rect_filled(r, 3.0, color.gamma_multiply(0.55));
+            painter.rect_stroke(r, 3.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+            if t.selected.contains(&i) {
+                painter.rect_stroke(
+                    r.expand(2.0),
+                    4.0,
+                    Stroke::new(2.0, theme::PLAYHEAD),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if n.manual && x_of(n.start) >= area.left() {
+                painter.circle_filled(Pos2::new(r.left() + 5.0, y), 2.5, theme::PLAYHEAD);
+            }
+        }
+        draw_contour(
+            &painter,
+            &take.contour,
+            t0,
+            t1,
+            step_for(&take.contour),
+            0.0,
+            &x_of,
+            &y_of,
+            |_| ContourStyle::Solid(color, 2.0),
+        );
+        // Audio still being rendered: a thin underline under that span.
+        if let Some((ra, rb)) = t.rendering {
+            let (xa, xb) = (x_of(ra).max(area.left()), x_of(rb).min(area.right()));
+            if xb > xa {
+                let y = area.bottom() - 2.0;
+                painter.line_segment(
+                    [Pos2::new(xa, y), Pos2::new(xb, y)],
+                    Stroke::new(3.0, if t.render_failed { theme::OFF } else { color }),
+                );
+            }
         }
     }
 
@@ -510,7 +761,8 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
             .and_then(|s| s.target_hz_at(at))
             .map_or(theme::LIVE_NEUTRAL, |t| {
                 theme::band_color(Band::of(cents_between(hz, t)))
-            });
+            })
+            .gamma_multiply(dim);
         let joins = prev.filter(|&(_, m, wall, gap)| {
             if gap {
                 p.wall_frame - wall <= bridge && (midi - m).abs() < BRIDGE_SEMITONES
@@ -591,6 +843,40 @@ pub fn show(ui: &mut Ui, view: &mut PlotView, input: &PlotInput) -> PlotResponse
                 [Pos2::new(a, area.bottom()), Pos2::new(b, area.bottom())],
                 Stroke::new(2.0, theme::GRID_C),
             );
+        }
+    }
+
+    // Tune mode readouts: the target next to the cursor while dragging notes, else the hovered
+    // note's pitches and amounts.
+    if let Some(t) = tune
+        && let Some(p) = resp.hover_pos().or(pointer)
+    {
+        let text = match &view.drag {
+            Some(Drag::MoveNotes {
+                notes,
+                start,
+                accum,
+            }) => Some(
+                moved_targets(&notes[..1], &start[..1], *accum, t.tuning, shift_held)
+                    .first()
+                    .map_or(String::new(), |&(_, m)| pitch_label(m)),
+            ),
+            Some(_) => None,
+            None => note_at(&None, p).map(|i| note_readout(&t.tuning.notes[i])),
+        };
+        if let Some(text) = text {
+            let g = painter.layout_no_wrap(text, FontId::proportional(12.0), theme::PLAYHEAD);
+            let at = Pos2::new(p.x + 14.0, p.y - g.size().y - 8.0);
+            let at = Pos2::new(
+                at.x.min(area.right() - g.size().x - 6.0),
+                at.y.max(area.top() + 2.0),
+            );
+            painter.rect_filled(
+                Rect::from_min_size(at, g.size()).expand(4.0),
+                3.0,
+                theme::OVERVIEW_BG,
+            );
+            painter.galley(at, g, theme::PLAYHEAD);
         }
     }
 

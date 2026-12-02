@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use crate::audio::mixer::{Audio, Playback, Track, db_to_gain, take_audible};
@@ -10,6 +11,7 @@ use crate::feedback::{self, IN_TUNE_CENTS, Note, Phrase, PhraseScore};
 use crate::pitch::contour::Contour;
 use crate::pitch::live::{BRIDGE_GAP_SECS, HOP as LIVE_HOP};
 use crate::pitch::note::{cents_between, midi_to_hz};
+use crate::pitch::tune::{Loudness, Tuning, predicted_contour};
 use crate::project::export::ExportInput;
 use crate::project::{Project, TakeEntry, takes};
 
@@ -28,9 +30,76 @@ pub struct TakeState {
     pub contour: Contour,
     pub analysed: bool,
     pub scores: Vec<PhraseScore>,
+    /// Set on a tuned take whose notes could be loaded: it can be edited in tune mode.
+    pub tune: Option<TuneState>,
+}
+
+/// A tuned take's notes and what re-rendering them needs. Its `TakeState::contour` is the
+/// predicted contour (the original's, shifted by the tuning curve), so the plot follows each edit
+/// at once while the audio is re-rendered.
+pub struct TuneState {
+    pub tuning: Tuning,
+    /// The contour of the original take the tuning renders from.
+    pub orig_contour: Contour,
+    /// `tuning.curve(orig_contour)`, kept to find what the next edit changes.
+    pub curve: Vec<f32>,
+    /// The original audio: loaded on entering tune mode (or kept from the snap).
+    pub orig: Option<Arc<Audio>>,
+    /// The original's level, measured when first needed: where a re-render may be spliced in.
+    pub loudness: Option<Arc<Loudness>>,
+    pub loading_orig: bool,
+    /// Bumped on every edit; a render for an older one is dropped (and stops early).
+    pub generation: u64,
+    pub current: Arc<AtomicU64>,
+    /// A region render is running on the tune renderer.
+    pub in_flight: bool,
+    /// Song frames changed since the audio was last rendered: what the next render covers.
+    pub dirty: Option<(i64, i64)>,
+    /// The last render failed: retried with the next edit.
+    pub error: Option<String>,
+}
+
+impl TuneState {
+    pub fn new(tuning: Tuning, orig_contour: Contour, orig: Option<Arc<Audio>>, rate: u32) -> Self {
+        Self {
+            curve: tuning.curve(&orig_contour, rate),
+            tuning,
+            orig_contour,
+            orig,
+            loudness: None,
+            loading_orig: false,
+            generation: 0,
+            current: Arc::new(AtomicU64::new(0)),
+            in_flight: false,
+            dirty: None,
+            error: None,
+        }
+    }
+
+    /// The contour the tuned take sounds like with the current curve.
+    pub fn predicted(&self) -> Contour {
+        predicted_contour(&self.orig_contour, &self.curve)
+    }
+
+    /// Whether its audio lags behind the notes (a render is running or due).
+    pub fn rendering(&self) -> bool {
+        self.dirty.is_some()
+    }
 }
 
 impl TakeState {
+    /// A take as recorded or generated, before analysis.
+    pub fn new(entry: TakeEntry, audio: Option<Arc<Audio>>, contour: Contour) -> Self {
+        Self {
+            entry,
+            audio,
+            contour,
+            analysed: false,
+            scores: Vec::new(),
+            tune: None,
+        }
+    }
+
     pub fn frames(&self) -> i64 {
         self.audio.as_ref().map_or_else(
             || self.contour.end_frame() - self.entry.start_frame,
@@ -57,6 +126,7 @@ pub struct Session {
     pub takes: Vec<TakeState>,
     /// Sources rendered for the selected practice speed (none at 100 %).
     pub stretched: Option<Stretched>,
+    pub lyrics: Option<crate::lyrics::Lyrics>,
     /// The target segmented into steady notes (untransposed), see [`Session::refresh_notes`].
     pub notes: Vec<Note>,
     /// What `notes` were computed from: target take, contour start, hop and length.
@@ -67,6 +137,7 @@ pub struct Session {
 impl Session {
     pub fn new(project: Project, rate_ok: bool) -> Self {
         Self {
+            lyrics: project.load_lyrics(),
             project,
             rate_ok,
             backing: None,
@@ -538,11 +609,12 @@ mod tests {
         let mut s = Session::new(Project::create(&dir, RATE).unwrap(), true);
         s.reference = Some(flat_contour(0, 0.5, 57.0));
         s.takes.push(TakeState {
-            entry: TakeEntry::new(2, 4_800),
-            audio: None,
-            contour: flat_contour(4_800, 0.4, 61.0),
             analysed: true,
-            scores: Vec::new(),
+            ..TakeState::new(
+                TakeEntry::new(2, 4_800),
+                None,
+                flat_contour(4_800, 0.4, 61.0),
+            )
         });
         s.refresh_notes();
         assert_eq!(s.notes.len(), 1);

@@ -58,6 +58,8 @@ pub struct Shared {
     pub dropped_disk: AtomicU32,
     pub buffer_size: AtomicU32,
     pub server_gone: AtomicBool,
+    /// Software gain on the mic, in dB (f32 bits; 0 = unity), set from the UI.
+    pub input_gain_db: AtomicU32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

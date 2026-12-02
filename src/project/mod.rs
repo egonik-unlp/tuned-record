@@ -4,9 +4,13 @@
 //! <dir>/project.toml        manifest
 //! <dir>/sources/backing.wav f32, project rate
 //! <dir>/sources/vocals.wav  f32, project rate
+//! <dir>/sources/lyrics.lrc  time-coded lyrics, or lyrics.srt (optional)
 //! <dir>/cache/reference.f0  reference contour (keyed by stem hash + analyzer version)
 //! <dir>/cache/stretch-<source>-<pct>.wav (+ .key)  a source rendered for a practice speed
 //! <dir>/takes/take-NNN.wav  mono f32 + .f0 contour + .scores.json + .start sidecar
+//!                           a tuned take adds .orig.wav + .orig.f0 (its own copy of the take it
+//!                           was tuned from) and .tune.json (scale and notes); its .wav is the
+//!                           current render
 //! ```
 
 pub mod audio_io;
@@ -20,8 +24,19 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::speed::Ratio;
+use crate::pitch::harmony::Scale;
 
 pub const MANIFEST: &str = "project.toml";
+/// Extensions of the files a take may have (`take-NNN.<ext>`).
+pub const TAKE_FILES: [&str; 7] = [
+    "wav",
+    "f0",
+    "scores.json",
+    "start",
+    "orig.wav",
+    "orig.f0",
+    "tune.json",
+];
 pub const FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -63,6 +78,31 @@ pub struct TakeEntry {
     pub soloed: bool,
     pub volume_db: f32,
     pub visible: bool,
+    /// Set on a take made by pitch-shifting another into a harmony instead of being sung.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harmony: Option<HarmonyOf>,
+    /// Set on a take made by snapping another to a scale; its notes are edited in tune mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuned: Option<TunedFrom>,
+}
+
+/// Where a tuned take came from. Its notes live in `take-NNN.tune.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TunedFrom {
+    /// The take that was snapped (it may have been deleted since).
+    pub source: u32,
+    /// The tuning's scale, for the take label (the tuning itself holds the same one).
+    pub scale: Scale,
+}
+
+/// Where a generated harmony take came from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HarmonyOf {
+    /// The take that was shifted.
+    pub source: u32,
+    /// Scale degrees it was moved by (2 = a 3rd above, −4 = a 5th below).
+    pub steps: i32,
+    pub key: Scale,
 }
 
 impl TakeEntry {
@@ -74,11 +114,32 @@ impl TakeEntry {
             soloed: false,
             volume_db: 0.0,
             visible: true,
+            harmony: None,
+            tuned: None,
         }
     }
 
     pub fn name(&self) -> String {
         format!("take {}", self.id)
+    }
+
+    /// E.g. "tuned take 3 · A harmonic minor", for a tuned take.
+    pub fn tuned_label(&self) -> Option<String> {
+        self.tuned
+            .as_ref()
+            .map(|t| format!("tuned take {} · {}", t.source, t.scale.name()))
+    }
+
+    /// E.g. "3rd above take 2 · G major", for a generated harmony.
+    pub fn harmony_label(&self) -> Option<String> {
+        self.harmony.as_ref().map(|h| {
+            format!(
+                "{} take {} · {}",
+                h.key.steps_name(h.steps),
+                h.source,
+                h.key.name()
+            )
+        })
     }
 }
 
@@ -88,6 +149,9 @@ pub struct Manifest {
     pub sample_rate: u32,
     pub backing: Option<Source>,
     pub vocals: Option<Source>,
+    /// Time-coded lyrics (LRC or SRT), copied into `sources/`.
+    #[serde(default)]
+    pub lyrics: Option<Source>,
     #[serde(default)]
     pub guide: Guide,
     #[serde(default)]
@@ -125,6 +189,7 @@ impl Project {
                 sample_rate,
                 backing: None,
                 vocals: None,
+                lyrics: None,
                 guide: Guide::default(),
                 takes: Vec::new(),
                 next_take_id: 1,
@@ -174,6 +239,43 @@ impl Project {
         self.dir.join(rel)
     }
 
+    /// Copies an LRC or SRT file into the project and records it in the manifest.
+    pub fn import_lyrics(&mut self, from: &Path) -> Result<crate::lyrics::Lyrics> {
+        let text =
+            std::fs::read(from).with_context(|| format!("could not read {}", from.display()))?;
+        let lyrics = crate::lyrics::parse(&String::from_utf8_lossy(&text));
+        if lyrics.lines.is_empty() {
+            bail!(
+                "{} has no time-coded lines ([mm:ss.xx] text)",
+                from.display()
+            );
+        }
+        let ext = if String::from_utf8_lossy(&text).contains("-->") {
+            "srt"
+        } else {
+            "lrc"
+        };
+        let file = format!("sources/lyrics.{ext}");
+        if let Some(old) = &self.manifest.lyrics {
+            let _ = std::fs::remove_file(self.path(&old.file));
+        }
+        std::fs::write(self.path(&file), &text)?;
+        self.manifest.lyrics = Some(Source {
+            file,
+            original_name: from
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+        });
+        self.save()?;
+        Ok(lyrics)
+    }
+
+    pub fn load_lyrics(&self) -> Option<crate::lyrics::Lyrics> {
+        let src = self.manifest.lyrics.as_ref()?;
+        let text = std::fs::read(self.path(&src.file)).ok()?;
+        Some(crate::lyrics::parse(&String::from_utf8_lossy(&text)))
+    }
+
     pub fn reference_cache(&self) -> PathBuf {
         self.dir.join("cache/reference.f0")
     }
@@ -208,7 +310,7 @@ impl Project {
     pub fn delete_take(&mut self, id: u32) -> Result<()> {
         self.manifest.takes.retain(|t| t.id != id);
         self.save()?;
-        for ext in ["wav", "f0", "scores.json", "start"] {
+        for ext in TAKE_FILES {
             let p = self.take_file(id, ext);
             if p.exists() {
                 std::fs::remove_file(p)?;
@@ -258,12 +360,47 @@ mod tests {
             volume_db: -3.0,
             ..TakeEntry::new(1, 4800)
         });
+        p.manifest.takes.push(TakeEntry {
+            harmony: Some(HarmonyOf {
+                source: 1,
+                steps: 2,
+                key: Scale::new(7, crate::pitch::harmony::ScaleKind::Major),
+            }),
+            ..TakeEntry::new(2, 4800)
+        });
         p.save().unwrap();
         let q = Project::open(&d).unwrap();
         assert_eq!(q.manifest, p.manifest);
         assert!(
             Project::create(&d, 48_000).is_err(),
             "non-empty folder must be refused"
+        );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn opens_harmony_takes_saved_before_scale_kinds() {
+        // As written by the first harmony version: the key as `{ tonic, minor }`.
+        let d = temp_dir("legacy-key");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join(MANIFEST),
+            "format_version = 1\nsample_rate = 48000\nnext_take_id = 3\n\n\
+             [[takes]]\nid = 2\nstart_frame = 4800\nmuted = false\nsoloed = false\n\
+             volume_db = 0.0\nvisible = true\n\n\
+             [takes.harmony]\nsource = 1\nsteps = 2\n\n\
+             [takes.harmony.key]\ntonic = 9\nminor = true\n",
+        )
+        .unwrap();
+        let p = Project::open(&d).unwrap();
+        let h = p.take(2).unwrap().harmony.as_ref().unwrap();
+        assert_eq!(
+            h.key,
+            Scale::new(9, crate::pitch::harmony::ScaleKind::NaturalMinor)
+        );
+        assert_eq!(
+            p.take(2).unwrap().harmony_label().as_deref(),
+            Some("3rd above take 1 · A natural minor")
         );
         std::fs::remove_dir_all(d).unwrap();
     }

@@ -35,6 +35,8 @@ pub const BAND_NEAR: Color32 = Color32::from_rgba_unmultiplied_const(0x9a, 0xa0,
 /// The untransposed melody while the guide is transposed for a harmony.
 pub const MELODY: Color32 = Color32::from_rgb(0x6a, 0x70, 0x7a);
 pub const LOOP: Color32 = Color32::from_rgba_unmultiplied_const(0x56, 0xb4, 0xe9, 0x1c);
+/// Lyrics words already sung.
+pub const LYRIC_SUNG: Color32 = Color32::from_rgb(0x56, 0xb4, 0xe9);
 pub const OVERVIEW_BG: Color32 = Color32::from_rgb(0x1e, 0x21, 0x26);
 
 const TAKES: [Color32; 7] = [
